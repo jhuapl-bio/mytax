@@ -42,6 +42,63 @@
                   class="mtx-plate-input-wide"
               ></v-select>
             </div>
+            <!-- TASS overlay (only when some sample has TaxTriage scores) -->
+            <div v-if="tassAvailable" class="mtx-plate-ctrl-wrap mtx-tass-ctrl" :class="{ on: tassActive }">
+              <span class="mtx-plate-ctrl-label">TASS overlay <InfoIcon text="TaxTriage TASS confidence (0–100) for genus and species cells of samples scored with TASS. Badges show the score; colours compare it with the cut-off. Hover a cell for details, click its badge for the sample's full TASS table." /></span>
+              <div class="mtx-tass-ctrl-row">
+                <v-tooltip bottom max-width="300">
+                  <template v-slot:activator="{ on, attrs }">
+                    <button v-bind="attrs" v-on="on" class="mtx-tass-toggle" :class="{ on: tassActive }" @click="$emit('update:tassOn', !tassOn)">
+                      <v-icon small>{{ tassActive ? 'mdi-shield-check' : 'mdi-shield-outline' }}</v-icon>
+                      {{ tassActive ? 'On' : 'Off' }}
+                    </button>
+                  </template>
+                  <span>{{ tassActive ? 'Hide' : 'Show' }} TASS confidence scores on the heatmap ({{ tassSampleCount }} scored sample{{ tassSampleCount === 1 ? '' : 's' }}).</span>
+                </v-tooltip>
+                <template v-if="tassActive">
+                  <v-btn-toggle v-model="tassStyle" mandatory dense class="mtx-tass-style">
+                    <v-tooltip bottom v-for="o in tassStyles" :key="o.value">
+                      <template v-slot:activator="{ on, attrs }">
+                        <v-btn small :value="o.value" v-bind="attrs" v-on="on"><v-icon small>{{ o.icon }}</v-icon></v-btn>
+                      </template>
+                      <span>{{ o.tip }}</span>
+                    </v-tooltip>
+                  </v-btn-toggle>
+                  <v-tooltip bottom max-width="300">
+                    <template v-slot:activator="{ on, attrs }">
+                      <button v-bind="attrs" v-on="on" class="mtx-tass-chip" :class="{ on: tassDim }" @click="tassDim = !tassDim">
+                        <v-icon x-small>mdi-brightness-6</v-icon> Dim below cut-off
+                      </button>
+                    </template>
+                    <span>Fade cells of scored samples whose taxon has no TASS score at or above the cut-off, so the confident detections stand out.</span>
+                  </v-tooltip>
+                  <v-tooltip bottom max-width="300">
+                    <template v-slot:activator="{ on, attrs }">
+                      <button v-bind="attrs" v-on="on" class="mtx-tass-chip" :class="{ on: tassOnlyPassing }" @click="tassOnlyPassing = !tassOnlyPassing">
+                        <v-icon x-small>mdi-filter-check-outline</v-icon> Passing taxa only
+                      </button>
+                    </template>
+                    <span>Only list taxa that reach the cut-off in at least one sample (applied before Top N).</span>
+                  </v-tooltip>
+                </template>
+              </div>
+              <div v-if="tassActive" class="mtx-tass-ctrl-row mtx-tass-cut">
+                <v-tooltip bottom max-width="300">
+                  <template v-slot:activator="{ on, attrs }">
+                    <span v-bind="attrs" v-on="on" class="mtx-tass-cut-label">Cut-off</span>
+                  </template>
+                  <span>"Per sample" uses TaxTriage's tuned cut-off for each sample's type (e.g. {{ tassSampleCutoffText }}). Pick "Custom" to apply one value to every sample.</span>
+                </v-tooltip>
+                <v-btn-toggle v-model="tassCutoffMode" mandatory dense class="mtx-tass-style">
+                  <v-btn small value="sample">Per sample</v-btn>
+                  <v-btn small value="custom">Custom</v-btn>
+                </v-btn-toggle>
+                <template v-if="tassCutoffMode === 'custom'">
+                  <v-slider v-model="tassCustomCutoff" min="0" max="100" step="1" dense hide-details class="mtx-tass-slider"></v-slider>
+                  <b class="mtx-tass-cut-val">{{ tassCustomCutoff }}</b>
+                </template>
+              </div>
+            </div>
             <div v-if="isDrilledToSpecies" class="mtx-drill-chip">
               <span>Genus: <strong>{{ drillTarget }}</strong></span>
               <v-btn small text color="primary" @click="clearDrill">Back to genera</v-btn>
@@ -50,6 +107,16 @@
           <div v-if="selectedAttribute === 'G'" class="mtx-drill-note">
             <span v-if="!isDrilledToSpecies">Click a genus cell (or its label on the left axis) to drill down to species.</span>
             <span v-else>Species under genus {{ drillTarget }} across samples.</span>
+          </div>
+          <!-- TASS legend -->
+          <div v-if="tassActive" class="mtx-tass-legend">
+            <span class="mtx-tass-legend-h"><v-icon x-small color="#15803d">mdi-shield-check</v-icon> TASS</span>
+            <span class="mtx-tl"><i class="b pass">88</i>at/above cut-off</span>
+            <span class="mtx-tl"><i class="b mid">52</i>at least half the cut-off</span>
+            <span class="mtx-tl"><i class="b low">12</i>below</span>
+            <span class="mtx-tl"><i class="hc"></i>high-consequence pathogen</span>
+            <span class="mtx-tl mtx-tl-dim">no badge = not scored (other rank, or sample without TASS)</span>
+            <span v-if="tassViewNote" class="mtx-tass-note"><v-icon x-small color="#b45309">mdi-information-outline</v-icon> {{ tassViewNote }}</span>
           </div>
           <div class="mtx-plate-canvas" ref="plateCanvas">
             <PlotExportButton :target="() => $refs.plateCanvas" :filename="'heatmap_' + selectedAttribute" />
@@ -76,12 +143,16 @@
 
 <script>
   import * as d3 from 'd3'
+  const TASS_PREF = 'mtx.heatmap.tass.'
+  function loadTassPref(k, d){ try { const v = localStorage.getItem(TASS_PREF + k); return v == null ? d : v } catch (e) { return d } }
   import InfoIcon from '@/components/InfoIcon.vue'
   import PlotExportButton from '@/components/PlotExportButton.vue'
   export default {
     name: 'Plates',
     components: { InfoIcon, PlotExportButton },
-    props: ["inputdata", "namesData", "socket", 'samplenames', 'selectedTaxid', 'selectedAttribute', 'legendPlacement'],
+    props: ["inputdata", "namesData", "socket", 'samplenames', 'selectedTaxid', 'selectedAttribute', 'legendPlacement',
+      // optional TASS overlay: sample -> { threshold, groups, scores: { taxid -> {...} } }
+      'tassData', 'tassOn'],
     watch: {
       valueAttr(newval){
         this.makePlot()
@@ -114,8 +185,32 @@
           this.makePlot()
         }
       },
+      // overlay toggled / options changed / new scores arrived
+      tassData(){ if (this.inputdata && this.tassOn) this.makePlot() },
+      tassOn(){ if (this.inputdata) this.makePlot() },
+      tassStyle(v){ this.saveTassPref('style', v); this.makePlot() },
+      tassDim(v){ this.saveTassPref('dim', v ? '1' : '0'); this.makePlot() },
+      tassOnlyPassing(v){ this.saveTassPref('only', v ? '1' : '0'); this.makePlot() },
+      tassCutoffMode(v){ this.saveTassPref('cutmode', v); this.makePlot() },
+      tassCustomCutoff(v){
+        this.saveTassPref('cut', String(v))
+        clearTimeout(this._cutT)
+        this._cutT = setTimeout(() => this.makePlot(), 120)
+      },
     },
     data: () => ({
+      // TASS overlay options (remembered per browser)
+      tassStyle: loadTassPref('style', 'badge'),
+      tassDim: loadTassPref('dim', '0') === '1',
+      tassOnlyPassing: loadTassPref('only', '0') === '1',
+      tassCutoffMode: loadTassPref('cutmode', 'sample'),
+      tassCustomCutoff: Number(loadTassPref('cut', '75')) || 75,
+      tassViewNote: '',
+      tassStyles: [
+        { value: 'badge', icon: 'mdi-numeric', tip: 'Score badge in each scored cell' },
+        { value: 'outline', icon: 'mdi-border-all-variant', tip: 'Outline cells in the pass/fail colour (no numbers)' },
+        { value: 'both', icon: 'mdi-shield-star-outline', tip: 'Badge and outline' }
+      ],
       width: 500,
       drillTarget: null,
       selectedNameAttr: 'default (scientific name)',
@@ -166,6 +261,17 @@
 
     }),
     computed: {
+      tassSampleCount(){
+        const t = this.tassData || {}
+        return Object.keys(t).filter((k) => t[k] && t[k].scores && Object.keys(t[k].scores).length).length
+      },
+      tassAvailable(){ return this.tassSampleCount > 0 },
+      tassActive(){ return !!this.tassOn && this.tassAvailable },
+      tassSampleCutoffText(){
+        const t = this.tassData || {}
+        const ex = Object.values(t).find((x) => x && x.threshold != null)
+        return ex ? `${ex.threshold} for ${ex.sampleType || 'this'} samples` : '75'
+      },
       isDrilledToSpecies(){
         return this.selectedAttribute === 'G' && !!this.drillTarget
       },
@@ -195,6 +301,68 @@
       // The tooltip lives on <body>, so it needs an instance-unique id too.
       tipId(){
         return `plateHoverTip-${this._uid}`
+      },
+      saveTassPref(k, v){ try { localStorage.setItem(TASS_PREF + k, v) } catch (e) { /* storage unavailable */ } },
+      // Cut-off in effect for a sample: custom value, or TaxTriage's per-type one.
+      tassCutoff(sample){
+        if (this.tassCutoffMode === 'custom') return Number(this.tassCustomCutoff)
+        const t = this.tassData && this.tassData[sample]
+        return t && t.threshold != null ? Number(t.threshold) : null
+      },
+      // TASS score for one heatmap cell (sample + taxid) when the overlay is on, or null.
+      tassFor(sample, taxid){
+        if (!this.tassActive) return null
+        const t = this.tassData && this.tassData[sample]
+        if (!t || !t.scores || taxid == null) return null
+        const hit = t.scores[String(taxid)]
+        if (!hit) return null
+        const cut = this.tassCutoff(sample)
+        const v = Number(hit.tass) || 0
+        const level = cut == null ? 'none' : (v >= cut ? 'pass' : (v >= cut * 0.5 ? 'mid' : 'low'))
+        return { ...hit, cutoff: cut, level, passes: cut == null ? null : v >= cut, sampleType: t.sampleType }
+      },
+      tassColor(level){
+        return ({ pass: '#15803d', mid: '#d97706', low: '#94a3b8', none: '#1e6b97' })[level] || '#1e6b97'
+      },
+      // Per-sample overlay summary (for the marker row under the plot).
+      tassSampleSummary(sample){
+        const t = this.tassData && this.tassData[sample]
+        if (!t || !t.scores || !Object.keys(t.scores).length) return null
+        const cut = this.tassCutoff(sample)
+        const groups = t.groups || []
+        const passing = cut == null ? null : groups.filter((g) => (Number(g.tass) || 0) >= cut).length
+        const best = groups.slice().sort((a, b) => (b.tass || 0) - (a.tass || 0))[0]
+        return { cut, passing, groups: groups.length, best, sampleType: t.sampleType, updatedAt: t.updatedAt, alignedReads: t.alignedReads, totalReads: t.totalReads }
+      },
+      // TASS block for the cell tooltip.
+      tassTipHtml(d){
+        const t = this.tassFor(d.name, d.taxid)
+        if (!t) {
+          const sum = this.tassActive ? this.tassSampleSummary(d.name) : null
+          return sum ? `<div class="mtx-tip-tass mtx-tip-tass--none">TASS: not scored at this level for ${this.$sampleLabel(d.name)} (scores exist for genus/species with ≥ min reads)</div>` : ''
+        }
+        const v = Number(t.tass) || 0
+        const col = this.tassColor(t.level)
+        const verdict = t.cutoff == null ? 'no cut-off' : (t.passes ? `passes (≥ ${t.cutoff})` : `below cut-off ${t.cutoff}`)
+        const cutMark = t.cutoff == null ? '' : `<i class="cut" style="left:${Math.min(100, t.cutoff)}%"></i>`
+        const fmtPct = (x) => x == null ? '—' : `${(100 * x).toFixed(x >= 0.1 ? 0 : 1)}%`
+        return `
+          <div class="mtx-tip-tass">
+            <div class="mtx-tip-tass-h">
+              <span>TASS confidence</span>
+              <span class="chip" style="background:${col}">${v.toFixed(1)}</span>
+            </div>
+            <div class="mtx-tip-tass-bar"><span style="width:${Math.min(100, v)}%;background:${col}"></span>${cutMark}</div>
+            <div class="mtx-tip-tass-v" style="color:${t.passes === false ? '#cbd5e1' : '#86efac'}">${verdict}${t.cutoff != null ? ` · ${this.tassCutoffMode === 'custom' ? 'custom' : (t.sampleType || 'sample')} cut-off` : ''}</div>
+            <table class="mtx-tip-table">
+              <tr><td>Aligned reads</td><td>${t.reads != null ? Number(t.reads).toLocaleString() : '—'}</td></tr>
+              <tr><td>Coverage</td><td>${fmtPct(t.coverage)}${t.depth != null ? ` · depth ${t.depth}` : ''}</td></tr>
+              <tr><td>Mean MAPQ</td><td>${t.mapq != null ? t.mapq : '—'}</td></tr>
+              ${t.category ? `<tr><td>Class</td><td>${t.category}</td></tr>` : ''}
+              ${t.highCons ? '<tr><td></td><td style="color:#fca5a5;font-weight:700">⚠ high-consequence pathogen</td></tr>' : ''}
+            </table>
+            <div class="mtx-tip-tass-hint">Click the badge for ${this.$sampleLabel(d.name)}'s full TASS table</div>
+          </div>`
       },
       removeTooltip(){
         d3.select(`#${this.tipId()}`).remove()
@@ -253,7 +421,8 @@
       clearParentHighlight(){
         const svg = this.plotSvg()
         if (svg.empty()) return
-        svg.selectAll('g.nodestop2').style('opacity', 1)
+        // restore the TASS dimming (if any) rather than full opacity
+        svg.selectAll('g.nodestop2').style('opacity', (d) => this._tassOpacity ? this._tassOpacity(d) : 1)
         svg.selectAll('rect.mtx-band').style('opacity', 0.12)
         svg.selectAll('rect.mtx-band-accent').style('opacity', 0.7)
       },
@@ -320,11 +489,26 @@
           this.lineageMaps[sn] = m
         }
 
+        // TASS "passing taxa only": taxids at/above the cut-off in ANY sample
+        let tassPass = null
+        if (this.tassActive && this.tassOnlyPassing) {
+          tassPass = new Set()
+          for (const [sn, t] of Object.entries(this.tassData || {})) {
+            if (!t || !t.scores) continue
+            const cut = this.tassCutoff(sn)
+            for (const [taxid, sc] of Object.entries(t.scores)) {
+              if (cut == null || (Number(sc.tass) || 0) >= cut) tassPass.add(String(taxid))
+            }
+          }
+        }
         let tops = []
         for (let [samplename, sample] of Object.entries(this.inputdata)){
           if (sample){
             let data = sample.filter((f)=>{
               if (!f || f.taxid === -1) {
+                return false
+              }
+              if (tassPass && !tassPass.has(String(f.taxid))) {
                 return false
               }
               if (this.isDrilledToSpecies) {
@@ -536,7 +720,7 @@
           // left margin is widened to fit (longer) taxon names; the top margin
           // holds the rotated sample labels.
           this.boxHeight = 26
-          var margin = {top: 150, right: 24, bottom: 30, left: 260}
+          var margin = {top: 150, right: 24, bottom: this.tassActive ? 50 : 30, left: 260}
         this.height = this.boxHeight*unique_taxids.length + margin.top + margin.bottom
         div.style("height", `${this.height} px`)
 
@@ -695,6 +879,7 @@
                   <tr><td>Value</td><td>${valueText}</td></tr>
                   <tr><td>Metric</td><td>${$this.valueAttr.name}</td></tr>
                 </table>
+                ${$this.tassTipHtml(d)}
                 ${lineageHtml ? `<div class="mtx-tip-lineage-h">Lineage</div><div class="mtx-tip-lineage">${lineageHtml}</div>` : ''}
               `)
             placeTip(e)
@@ -713,6 +898,128 @@
               this.drillIntoGenus(d.top)
             }
           })
+        // ---- TASS overlay -------------------------------------------------
+        // badge (score) and/or outline per scored genus/species cell, coloured
+        // pass / ≥half / below vs the cut-off; a red corner marks
+        // high-consequence pathogens; optional dimming of everything that
+        // doesn't pass; and a per-sample marker row under the plot. Badges are
+        // clickable (open the sample's TASS table) and share the cell tooltip.
+        this._tassOpacity = null
+        this.tassViewNote = ''
+        if (this.tassActive) {
+          const cw = Math.max(1, sampleScale.bandwidth())
+          const ch = Math.max(1, taxidScale.bandwidth())
+          const tf = (d) => this.tassFor(d.name, d.taxid)
+          const scored = node.filter((d) => !!tf(d))
+          const scoredSamples = new Set(samplenames.filter((sn) => this.tassSampleSummary(sn)))
+          if (scoredSamples.size && scored.empty()) {
+            this.tassViewNote = 'No TASS scores at this rank — TASS scores genus and species (switch Rank to Genus or Species, or drill into a genus).'
+          }
+          const showBadge = this.tassStyle !== 'outline'
+          const showOutline = this.tassStyle !== 'badge'
+          const cellOf = (el) => d3.select(el.parentNode).select('rect.mtx-heat-cell')   // badge -> its cell <g>
+          if (showOutline) {
+            scored.append('rect').attr('class', 'mtx-tass-outline')
+              .attr('x', 1).attr('y', 1)
+              .attr('width', Math.max(1, cw - 2)).attr('height', Math.max(1, ch - 2))
+              .attr('rx', 2).attr('fill', 'none')
+              .attr('stroke', (d) => this.tassColor(tf(d).level))
+              .attr('stroke-width', (d) => tf(d).level === 'pass' ? 2.4 : 1.6)
+              .attr('stroke-dasharray', (d) => tf(d).level === 'low' ? '3 2' : null)
+              .style('pointer-events', 'none')
+          }
+          // high-consequence corner flag
+          scored.filter((d) => tf(d).highCons).append('path').attr('class', 'mtx-tass-hc')
+            .attr('d', `M0,0 L${Math.min(10, cw / 2)},0 L0,${Math.min(10, ch / 2)} Z`)
+            .attr('fill', '#dc2626').style('pointer-events', 'none')
+          if (showBadge) {
+            const wide = cw >= 34
+            const bw = wide ? 32 : 0
+            const bh = Math.min(17, ch - 4)
+            const g = scored.append('g').attr('class', 'mtx-tass-badge')
+              .attr('transform', wide ? `translate(${cw - bw - 3}, ${(ch - bh) / 2})` : `translate(${cw - 6}, 6)`)
+              .style('cursor', 'pointer')
+            if (wide) {
+              g.append('rect').attr('width', bw).attr('height', bh).attr('rx', bh / 2)
+                .attr('fill', (d) => tf(d).level === 'pass' ? this.tassColor('pass') : '#fff')
+                .attr('stroke', (d) => this.tassColor(tf(d).level)).attr('stroke-width', 1.5)
+                .style('filter', 'drop-shadow(0 1px 1px rgba(15,28,42,.25))')
+              g.append('text').attr('x', bw / 2).attr('y', bh / 2).attr('dy', '0.35em')
+                .attr('text-anchor', 'middle').style('font-size', '10.5px').style('font-weight', 800)
+                .attr('fill', (d) => tf(d).level === 'pass' ? '#fff' : this.tassColor(tf(d).level))
+                .text((d) => Math.round(Number(tf(d).tass) || 0))
+            } else {
+              g.append('circle').attr('r', 4)
+                .attr('fill', (d) => this.tassColor(tf(d).level)).attr('stroke', '#fff').attr('stroke-width', 1.2)
+            }
+            g.on('mouseenter', function (e) {
+                d3.select(this).select('rect,circle').attr('stroke-width', 2.6)
+                cellOf(this).dispatch('mouseenter'); placeTip(e)
+              })
+              .on('mousemove', (e) => placeTip(e))
+              .on('mouseleave', function () {
+                d3.select(this).select('rect,circle').attr('stroke-width', 1.5)
+                cellOf(this).dispatch('mouseleave')
+              })
+              .on('click', (e, d) => {
+                e.stopPropagation()
+                tooltip.style('opacity', 0)
+                this.$emit('open-tass', { sample: d.name, filter: (tf(d).name || d.top || '') })
+              })
+          }
+          if (this.tassDim) {
+            const anyScored = !scored.empty()
+            this._tassOpacity = (d) => {
+              if (!anyScored || !d || !scoredSamples.has(d.name)) return 1
+              const t = tf(d)
+              return t && t.passes !== false ? 1 : 0.22
+            }
+            node.style('opacity', (d) => this._tassOpacity(d))
+          }
+          // per-sample marker row: passing groups / scored groups, under each column
+          const markY = height + 10
+          const rowLabel = svg.append('text').attr('class', 'mtx-tass-rowlabel')
+            .attr('x', -10).attr('y', markY + 8).attr('dy', '0.35em').attr('text-anchor', 'end')
+            .style('font-size', '10px').style('font-weight', 700).style('fill', '#15803d')
+            .text('TASS passing')
+          rowLabel.append('title').text('Organism groups at/above the TASS cut-off, out of those scored, per sample. Hover for details; click to open the sample\'s TASS table.')
+          const marks = svg.selectAll('g.mtx-tass-mark')
+            .data(samplenames.filter((sn) => scoredSamples.has(sn)))
+            .join('g').attr('class', 'mtx-tass-mark')
+            .attr('transform', (sn) => `translate(${(sampleScale(sn) || 0) + cw / 2}, ${markY})`)
+            .style('cursor', 'pointer')
+          const mw = Math.min(56, Math.max(26, cw - 4))
+          marks.append('rect').attr('x', -mw / 2).attr('width', mw).attr('height', 16).attr('rx', 8)
+            .attr('fill', (sn) => { const m = this.tassSampleSummary(sn); return m && m.passing ? '#dcfce7' : '#f1f5f9' })
+            .attr('stroke', (sn) => { const m = this.tassSampleSummary(sn); return m && m.passing ? '#16a34a' : '#94a3b8' })
+          marks.append('text').attr('y', 8).attr('dy', '0.35em').attr('text-anchor', 'middle')
+            .style('font-size', '10px').style('font-weight', 700)
+            .attr('fill', (sn) => { const m = this.tassSampleSummary(sn); return m && m.passing ? '#14532d' : '#475569' })
+            .text((sn) => { const m = this.tassSampleSummary(sn); return m ? (mw >= 40 ? `✓ ${m.passing ?? '–'}/${m.groups}` : `${m.passing ?? '–'}`) : '' })
+          const $p = this
+          marks.on('mouseenter', function (e, sn) {
+              d3.select(this).select('rect').attr('stroke-width', 2)
+              const m = $p.tassSampleSummary(sn)
+              const ago = m.updatedAt ? `${Math.max(0, Math.round((Date.now() - m.updatedAt) / 60000))} min ago` : '—'
+              tooltip.style('opacity', 1).html(`
+                <div class="mtx-tip-title">${$p.$fmtSample(sn)}</div>
+                <div class="mtx-tip-tass">
+                  <div class="mtx-tip-tass-h"><span>TASS summary</span></div>
+                  <table class="mtx-tip-table">
+                    <tr><td>Passing</td><td><b>${m.passing ?? '—'}</b> of ${m.groups} organism group(s)</td></tr>
+                    <tr><td>Cut-off</td><td>${m.cut ?? '—'} (${$p.tassCutoffMode === 'custom' ? 'custom' : (m.sampleType || 'sample') + ' default'})</td></tr>
+                    ${m.best ? `<tr><td>Top</td><td>${m.best.name} · ${Number(m.best.tass).toFixed(1)}</td></tr>` : ''}
+                    <tr><td>Reads scored</td><td>${m.alignedReads != null ? Number(m.alignedReads).toLocaleString() : '—'}${m.totalReads ? ` of ${Number(m.totalReads).toLocaleString()}` : ''}</td></tr>
+                    <tr><td>Updated</td><td>${ago}</td></tr>
+                  </table>
+                  <div class="mtx-tip-tass-hint">Click for the full TASS table</div>
+                </div>`)
+              placeTip(e)
+            })
+            .on('mousemove', (e) => placeTip(e))
+            .on('mouseleave', function () { d3.select(this).select('rect').attr('stroke-width', 1); tooltip.style('opacity', 0) })
+            .on('click', (e, sn) => { tooltip.style('opacity', 0); this.$emit('open-tass', { sample: sn }) })
+        }
         // Truncate sample labels (top axis) by how many sample columns there
         // are, and taxon labels (left axis) by how much room the left margin
         // gives us. Full names are always available via the <title> tooltip.
@@ -929,6 +1236,43 @@
 }
 .mtx-pl-val { flex: 0 0 auto; font-variant-numeric: tabular-nums; color: #5b7a90; font-weight: 600; }
 
+.mtx-tass-ctrl { padding: 6px 10px 8px; border-radius: 12px; border: 1px dashed #b7d3c2; background: #f6fbf8; }
+.mtx-tass-ctrl.on { border-style: solid; border-color: #86efac; background: #f0fdf4; box-shadow: 0 0 0 3px rgba(134,239,172,.25); }
+.mtx-tass-ctrl-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.mtx-tass-toggle {
+  display: inline-flex; align-items: center; gap: 5px; padding: 5px 13px 5px 10px; border-radius: 999px;
+  font-size: 13px; font-weight: 800; cursor: pointer; color: #166534;
+  background: #fff; border: 1.5px solid #22a06b; transition: background .15s, color .15s;
+}
+.mtx-tass-toggle .v-icon { color: inherit !important; }
+.mtx-tass-toggle:hover { background: #dcfce7; }
+.mtx-tass-toggle.on { background: #15803d; color: #fff; border-color: #15803d; }
+.mtx-tass-style ::v-deep .v-btn { height: 28px !important; min-width: 34px !important; font-size: 11px; text-transform: none; letter-spacing: 0; }
+.mtx-tass-style ::v-deep .v-btn--active { background: #dcfce7 !important; color: #14532d !important; }
+.mtx-tass-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px; cursor: pointer;
+  font-size: 11.5px; font-weight: 600; color: #3b4f61; background: #fff; border: 1px solid #cbd8e3;
+}
+.mtx-tass-chip:hover { border-color: #22a06b; }
+.mtx-tass-chip.on { background: #15803d; color: #fff; border-color: #15803d; }
+.mtx-tass-chip.on .v-icon { color: #fff !important; }
+.mtx-tass-cut { margin-top: 6px; }
+.mtx-tass-cut-label { font-size: 11px; font-weight: 700; color: #4b6275; text-decoration: underline dotted; cursor: help; }
+.mtx-tass-slider { width: 150px; flex: 0 0 150px; }
+.mtx-tass-cut-val { font-size: 13px; color: #14532d; min-width: 24px; }
+.mtx-tass-legend {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 8px 0 2px; padding: 7px 12px;
+  border: 1px solid #d8efe0; border-radius: 10px; background: #f8fdf9; font-size: 11.5px; color: #3b4f61;
+}
+.mtx-tass-legend-h { font-weight: 800; color: #14532d; letter-spacing: .04em; text-transform: uppercase; font-size: 10.5px; }
+.mtx-tl { display: inline-flex; align-items: center; gap: 6px; }
+.mtx-tl .b { font-style: normal; font-size: 10px; font-weight: 800; padding: 0 7px; border-radius: 8px; border: 1.5px solid; line-height: 15px; }
+.mtx-tl .b.pass { background: #15803d; border-color: #15803d; color: #fff; }
+.mtx-tl .b.mid { background: #fff; border-color: #d97706; color: #d97706; }
+.mtx-tl .b.low { background: #fff; border-color: #94a3b8; color: #94a3b8; }
+.mtx-tl .hc { width: 0; height: 0; border-top: 9px solid #dc2626; border-right: 9px solid transparent; }
+.mtx-tl-dim { color: #7b8fa1; }
+.mtx-tass-note { flex-basis: 100%; color: #92400e; }
 .mtx-drill-chip {
   display: inline-flex;
   align-items: center;
@@ -1019,5 +1363,14 @@
   flex: 0 0 auto;
 }
 .mtx-tip-lin .n { color: #e2e8f0; }
+.mtx-tip-tass { margin-top: 8px; padding-top: 7px; border-top: 1px solid rgba(255,255,255,.14); }
+.mtx-tip-tass--none { color: #94a3b8; font-size: 11px; }
+.mtx-tip-tass-h { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 10.5px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: #a7f3d0; }
+.mtx-tip-tass-h .chip { color: #fff; font-size: 12px; letter-spacing: 0; padding: 0 8px; border-radius: 9px; line-height: 18px; }
+.mtx-tip-tass-bar { position: relative; height: 7px; margin: 6px 0 4px; background: rgba(255,255,255,.14); border-radius: 4px; }
+.mtx-tip-tass-bar span { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; }
+.mtx-tip-tass-bar .cut { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: #fde68a; }
+.mtx-tip-tass-v { font-size: 11px; font-weight: 700; margin-bottom: 3px; }
+.mtx-tip-tass-hint { margin-top: 5px; font-size: 10.5px; color: #93c5fd; }
 .mtx-tip-lin.sel .n { color: #7fd1ff; font-weight: 700; }
 </style>

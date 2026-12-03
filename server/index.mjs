@@ -1,4 +1,7 @@
 
+// Must stay the first import: puts the conda env / venv bin dirs on PATH
+// before any other module spawns kraken2, python3, perseus, ...
+import { environment } from './envconfig.mjs'
 import path from 'path'
 import {logger} from './logger.js'
 import http from 'http'
@@ -18,6 +21,8 @@ import { getCachedIndex, ensureIndexBuilding } from './phylopic.mjs';
 import { getHealth, installDependency } from './health.mjs';
 import { getToolsStatus, setToolPath, setToolSettings, downloadDorado, cancelToolDownload, detectGpu } from './tools.mjs';
 import { COMMON_KITS } from './preprocess.mjs';
+import { getTaxtriageStatus, setTaxtriageSettings, pullTaxtriage, cancelTaxtriagePull } from './taxtriage.mjs';
+import { TASS_SAMPLE_TYPES, TASS_DEFAULTS, tassQueue, retryUnavailableTass } from './tass.mjs';
 // Our port
 let port = process.env.NODE_ENV == 'development' ? 7689 : 7689;
 // App and server
@@ -393,6 +398,70 @@ io.on('connection', (ws) => {
   })
   ws.on('cancelToolDownload', (msg) => {
     try { cancelToolDownload(msg && msg.tool) } catch (err) { logger.error(err) }
+  })
+  // --- TASS scoring (TaxTriage) ---------------------------------------------
+  // Where TaxTriage comes from (custom path / submodule / in-app download),
+  // its version, and whether the Python side can import what it needs.
+  const sendTaxtriage = (opts) => getTaxtriageStatus(opts)
+    .then((t) => ws.emit('taxtriageStatus', { ...t, sampleTypes: TASS_SAMPLE_TYPES, defaults: TASS_DEFAULTS }))
+    .catch((err) => logger.error(`taxtriageStatus: ${err}`))
+  sendTaxtriage()
+  ws.on('getTaxtriage', async (msg) => {
+    await sendTaxtriage({ forcePython: !!(msg && msg.refresh) })
+    if (msg && msg.refresh) retryUnavailableTass()
+  })
+  ws.on('setTaxtriageSettings', async (msg) => {
+    try {
+      const res = await setTaxtriageSettings(msg || {})
+      if (!res.ok) ws.emit('alert', { message: res.error })
+      else retryUnavailableTass()
+    } catch (err) { logger.error(err) }
+  })
+  ws.on('pullTaxtriage', (msg) => {
+    try {
+      pullTaxtriage({ ref: msg && msg.ref }).then(() => retryUnavailableTass()).catch((err) => logger.error(err))
+    } catch (err) { logger.error(err) }
+  })
+  ws.on('cancelTaxtriagePull', () => {
+    try { cancelTaxtriagePull() } catch (err) { logger.error(err) }
+  })
+  // Per-sample TASS results / control. Results are sent on demand (only to the
+  // asking socket); the sample status frame only carries the state + top hits.
+  const findSample = (msg) => {
+    const run = msg && msg.run
+    const name = msg && (msg.sample || msg.samplename)
+    const r = storage.orchestrator && storage.orchestrator.runs.find((x) => x.run === run)
+    return { run, name, s: r && r.samples ? r.samples[name] : null }
+  }
+  ws.on('getTass', (msg) => {
+    try {
+      const { run, name, s } = findSample(msg)
+      if (!s || !s.tassScorer) { ws.emit('tassResult', { run, sample: name, error: 'Sample not found' }); return }
+      ws.emit('tassResult', { run, sample: name, status: s.tassScorer.statusForWire(), result: s.tassScorer.getResult(), queue: { size: tassQueue.size, pending: tassQueue.pending } })
+    } catch (err) { logger.error(`${err} in getTass`) }
+  })
+  ws.on('getTassLog', (msg) => {
+    try {
+      const { run, name, s } = findSample(msg)
+      ws.emit('tassLog', { run, sample: name, lines: s && s.tassScorer ? s.tassScorer.getLog() : [] })
+    } catch (err) { logger.error(`${err} in getTassLog`) }
+  })
+  ws.on('runTass', (msg) => {
+    try {
+      const { name, s } = findSample(msg)
+      if (!s || !s.tassScorer) return
+      if (!s.tassScorer.enabled()) {
+        ws.emit('alert', { message: `TASS scoring is off for ${name} (it needs the minimap2 classifier and the TASS switch in the sample's settings).` })
+        return
+      }
+      s.tassScorer.request({ force: true })
+    } catch (err) { logger.error(`${err} in runTass`) }
+  })
+  ws.on('cancelTass', (msg) => {
+    try {
+      const { s } = findSample(msg)
+      if (s && s.tassScorer) s.tassScorer.cancel()
+    } catch (err) { logger.error(`${err} in cancelTass`) }
   })
   // Stop / retry a samplesheet entry's basecall/demux pipeline.
   ws.on('stopPreprocess', async (msg) => {

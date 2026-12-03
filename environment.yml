@@ -1,31 +1,59 @@
+# Mytax2 conda environment: everything the app needs, including Perseus.
+#
+#   conda env create -f environment.yml          # or: bash scripts/install.sh --conda
+#   conda activate mytax2
+#   npm install
+#
+# Native on Linux x86_64/aarch64 and macOS Intel/Apple Silicon (no CONDA_SUBDIR
+# tricks needed). Versions are deliberately left loose: the old exact pins
+# (python 3.8, kraken2 2.1.2, blast 2.12, nodejs 17.4) were never built for
+# Apple Silicon and made the solver grind for a very long time.
+#
+# Keep envs/tools.yml (the CLI-tool half used by the venv install) in sync with
+# the "command-line tools" block below.
 name: mytax2
 channels:
   - conda-forge
   - bioconda
-  - defaults
-  - anaconda
-  - r
+  - nodefaults          # don't mix in the anaconda `defaults` channel
 dependencies:
-  - anytree=2.8.0
+  # ---- runtimes -------------------------------------------------------------
+  - python=3.12         # Perseus supports 3.10-3.12 on conda
+  - pip
+  - nodejs>=20,<23      # server + Vue 2 / vue-cli 5 frontend
+
+  # ---- command-line tools ---------------------------------------------------
+  - kraken2>=2.1.3      # core classifier
+  - krakentools         # combine_kreports.py (merges per-file reports)
+  - bracken             # optional classifier: kraken2 -> bracken
+  - fastp               # optional read pre-filtering
+  - minimap2            # optional classifier: reference alignment
+  - samtools            # sorts/indexes minimap2 BAMs
+  - blast
+  - entrez-direct
   - jq
-  - biopython=1.79
-  - blast=2.12.0
-  - bzip2=1.0.8
-  - entrez-direct=16.2
-  - gawk=5.1.0
-  - kraken2=2.1.2
-  - krakentools=1.2
-  # Optional per-sample preprocessing / alternative classifiers, selectable in
-  # the samplesheet: fastp (low-quality read filtering), minimap2 (reference
-  # alignment) and bracken (abundance re-estimation on top of kraken2).
-  - fastp
-  - minimap2
-  - samtools
-  - bracken
-  - make=4.3
-  - ncurses=6.3
-  - nodejs=17.4.0
-  - numpy=1.22.3
-  - pandas=1.4.1
-  - pip=22.0.4
-  - python=3.8.12
+  - gawk
+  - make
+  - bzip2
+
+  # ---- python packages used by server/src/*.py ------------------------------
+  - anytree
+  - biopython
+  - numpy
+  - pandas
+
+  # ---- TASS scoring (optional: TaxTriage's match_paths.py on minimap2 BAMs) -
+  # The TaxTriage scripts come from a checkout (submodule / local path / in-app
+  # download, see scripts/setup-taxtriage.sh); these are what they import.
+  # install.sh --no-tass leaves them out.
+  - pysam              # tass
+  - sourmash           # tass
+  - scipy              # tass
+  - seaborn            # tass
+  - matplotlib-base    # tass
+  - openpyxl           # tass
+  - tqdm               # tass
+
+  # ---- Perseus (optional classifier: kraken2 -> Perseus refinement) --------
+  # Pulls in PyTorch, ete3, pyarrow, scikit-learn and alive-progress.
+  # - perseus>=1.2

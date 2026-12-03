@@ -91,11 +91,35 @@
         </div>
       </div>
 
+      <!-- TASS (TaxTriage) confidence: state + top hits; full table on demand -->
+      <div v-if="tass" class="ssum-block">
+        <div class="ssum-block-head ssum-tass-head">
+          TASS confidence
+          <span class="ssum-tass-state" :class="'ssum-tass-state--' + tass.state">{{ tassStateText }}</span>
+          <v-spacer></v-spacer>
+          <button class="ssum-link" @click="$emit('open-tass', sample)">All scores →</button>
+        </div>
+        <div v-if="tass.error" class="ssum-tass-err">{{ tass.error }}</div>
+        <div v-if="tass.top && tass.top.length">
+          <div v-for="t in tass.top" :key="t.name" class="ssum-taxon" :title="`${t.name}: TASS ${t.tass} from ${fmtCount(t.reads)} reads`">
+            <span class="ssum-taxon-name">{{ t.name }}<span v-if="t.highCons" class="ssum-hc" title="High-consequence pathogen">HC</span></span>
+            <span class="ssum-taxon-track"><span class="ssum-taxon-fill" :style="{ width: Math.max(2, t.tass || 0) + '%', background: tassColor(t) }"></span></span>
+            <span class="ssum-taxon-val">{{ t.tass != null ? t.tass.toFixed(1) : '—' }}</span>
+            <span class="ssum-taxon-reads">{{ fmtCount(t.reads) }}</span>
+          </div>
+          <div class="ssum-tass-sub">
+            {{ tass.organisms }} group(s)<template v-if="tass.threshold != null"> · {{ tass.passing }} at/above {{ tass.threshold }}</template>
+            · {{ fmtCount(tass.alignedReads) }} aligned reads from {{ tass.bams }} file(s)
+          </div>
+        </div>
+        <div v-else-if="!tass.error" class="ssum-tass-sub">{{ tass.enabled ? (tass.step || 'No scores yet.') : 'Scoring is off for this sample.' }}</div>
+      </div>
+
       <div class="ssum-block">
         <div class="ssum-block-head">Setup</div>
         <table class="ssum-kv">
           <tr><td>Input</td><td><code :title="sheet.path_1">{{ sheet.path_1 || '—' }}</code><template v-if="sheet.path_2"><br><code>{{ sheet.path_2 }}</code></template></td></tr>
-          <tr><td>Classifier</td><td>{{ classifierText }}<span v-if="sheet.fastp"> · fastp pre-filter</span></td></tr>
+          <tr><td>Classifier</td><td>{{ classifierText }}<span v-if="sheet.fastp"> · fastp pre-filter</span><span v-if="sheet.tass && (sheet.classifier || status.classifier) === 'minimap2'"> · TASS scoring</span></td></tr>
           <tr><td>Database</td><td><code :title="dbText">{{ dbText || '—' }}</code></td></tr>
           <tr v-if="sheet.platform"><td>Platform</td><td>{{ sheet.platform }}</td></tr>
           <tr><td>Real-time watch</td><td>{{ status.watching ? 'Listening for new reads' : (sheet.watch === false ? 'Off (one-time run)' : 'Not active') }}</td></tr>
@@ -110,6 +134,9 @@
       </v-btn>
       <v-btn small text v-if="online" @click="$emit('rerun', sample)">
         <v-icon small left>mdi-replay</v-icon>Re-run sample
+      </v-btn>
+      <v-btn small text v-if="tass" color="green darken-2" @click="$emit('open-tass', sample)">
+        <v-icon small left>mdi-shield-check-outline</v-icon>TASS scores
       </v-btn>
       <v-spacer></v-spacer>
       <v-btn small depressed @click="$emit('close')">Close</v-btn>
@@ -159,20 +186,30 @@ export default {
     },
     classifierText() {
       const c = this.sheet.classifier || this.status.classifier || 'kraken2'
-      return ({ kraken2: 'Kraken2', bracken: 'Kraken2 → Bracken', minimap2: 'minimap2 alignment' })[c] || c
+      return ({ kraken2: 'Kraken2', bracken: 'Kraken2 → Bracken', perseus: 'Kraken2 → Perseus', minimap2: 'minimap2 alignment' })[c] || c
     },
     dbText() {
       if ((this.sheet.classifier || this.status.classifier) === 'minimap2') return this.sheet.minimapDatabase || this.status.database
       return this.sheet.database || this.status.database
     },
-    maxTopPct() { return this.stats && this.stats.top.length ? this.stats.top[0].pct : 0 }
+    maxTopPct() { return this.stats && this.stats.top.length ? this.stats.top[0].pct : 0 },
+    tass() { return this.status.tass || null },
+    tassStateText() {
+      const t = this.tass || {}
+      return ({ idle: 'idle', waiting: 'waiting for reads', queued: 'queued', running: 'scoring…', done: 'up to date', error: 'failed', unavailable: 'TaxTriage not set up' })[t.state] || t.state
+    }
   },
   methods: {
     fmtBytes: formatBytes,
     fmtCount: formatCount,
     fmtPct: formatPct,
     fmtMbp(mbp) { return mbp >= 1000 ? `${(mbp / 1000).toFixed(2)} Gbp` : `${mbp.toFixed(1)} Mbp` },
-    barWidth(pct) { return this.maxTopPct ? `${Math.max(2, (100 * pct) / this.maxTopPct)}%` : '0%' }
+    barWidth(pct) { return this.maxTopPct ? `${Math.max(2, (100 * pct) / this.maxTopPct)}%` : '0%' },
+    tassColor(t) {
+      const th = this.tass && this.tass.threshold
+      if (th == null) return '#1e6b97'
+      return (t.tass || 0) >= th ? '#15803d' : '#9aa9b8'
+    }
   }
 }
 </script>
@@ -225,5 +262,15 @@ export default {
 .ssum-kv td { padding: 4px 0; vertical-align: top; border-bottom: 1px solid #eef2f6; }
 .ssum-kv td:first-child { width: 120px; color: #6b7f92; }
 .ssum-kv code { font-size: 11px; background: #f2f5f8; padding: 1px 4px; border-radius: 3px; word-break: break-all; }
+.ssum-tass-head { display: flex; align-items: center; gap: 8px; }
+.ssum-tass-state { font-size: 10px; font-weight: 600; text-transform: none; letter-spacing: 0; padding: 1px 7px; border-radius: 9px; background: #eef3f8; color: #3b4f61; }
+.ssum-tass-state--done { background: #dcfce7; color: #15803d; }
+.ssum-tass-state--running, .ssum-tass-state--queued, .ssum-tass-state--waiting { background: #dbeafe; color: #1e40af; }
+.ssum-tass-state--error { background: #fde8e8; color: #b91c1c; }
+.ssum-tass-state--unavailable { background: #fef3c7; color: #92400e; }
+.ssum-tass-err { font-size: 11.5px; color: #b91c1c; margin-bottom: 4px; word-break: break-word; }
+.ssum-tass-sub { font-size: 11px; color: #5b6f82; margin-top: 3px; }
+.ssum-link { background: none; border: 0; font-size: 11px; font-weight: 600; text-transform: none; letter-spacing: 0; color: #1e6b97; cursor: pointer; padding: 0; }
+.ssum-hc { font-style: normal; font-size: 9px; font-weight: 700; color: #b91c1c; background: #fee2e2; border-radius: 6px; padding: 0 4px; margin-left: 5px; }
 @media (max-width: 600px) { .ssum-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>

@@ -1,0 +1,32 @@
+# Python packages for the venv install (bash scripts/install.sh --venv).
+# Python 3.10-3.12 recommended (3.12 preferred).
+#
+# Command-line tools (kraken2, KrakenTools, bracken, fastp, minimap2, samtools,
+# node, ...) are not pip-installable; install.sh puts them in <venv>/tools from
+# envs/tools.yml. The conda route (environment.yml) installs everything at once.
+
+# used by server/src/*.py (report generation / merging)
+anytree>=2.8
+biopython>=1.79
+numpy
+pandas
+
+# TASS scoring (optional): the packages TaxTriage's bin/match_paths.py imports
+# to score minimap2 alignments. The TaxTriage scripts come from a checkout (git
+# submodule, local path or the in-app download; see scripts/setup-taxtriage.sh).
+# install.sh --no-tass leaves these out.
+pysam            # tass
+sourmash         # tass
+scipy            # tass
+seaborn          # tass
+matplotlib       # tass
+openpyxl         # tass
+tqdm             # tass
+
+# Perseus: kraken2 -> confidence refinement (optional classifier).
+# Pulls in torch, ete3, pyarrow, scikit-learn, alive-progress, legacy-cgi.
+# On Linux without a GPU, install.sh --cpu-torch avoids the multi-GB CUDA wheels.
+# Installed from the GitHub release: PyPI stops at 1.1.2, while bioconda (the
+# conda route) ships 1.2.0, which has a reworked feature extraction. Keeping
+# both routes on the same version keeps results comparable.
+perseus-metagenomics @ https://github.com/matnguyen/Perseus/archive/refs/tags/v1.2.0.tar.gz

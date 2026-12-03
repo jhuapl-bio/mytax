@@ -97,6 +97,7 @@ export  class Run {
             logger.error(err)
         } 
         try{
+            try { if (this.samples[sample] && this.samples[sample].tassScorer) this.samples[sample].tassScorer.dispose() } catch (e) { logger.error(e) }
             delete this.samples[sample]
             // get the samplesehet and console log is
             let index = this.samplesheet.findIndex((d)=>d.sample == sample)
@@ -139,6 +140,7 @@ export  class Run {
                 logger.error(err)
             }
             try{
+                try { if (this.samples[sample] && this.samples[sample].tassScorer) this.samples[sample].tassScorer.dispose() } catch (e) { logger.error(e) }
                 delete this.samples[sample]
                 const index = this.samplesheet.findIndex((d)=>d.sample == sample)
                 if (index > -1){
@@ -296,6 +298,18 @@ export  class Run {
         if (persist) await this.saveRunInformation()
         return 
     }
+    // Push a changed TASS toggle / config from a re-saved group entry onto an
+    // existing Sample (barcoded / paired expansions don't call Sample.update).
+    applyTassSettings(s, info){
+        try {
+            if (!s || !info) return
+            const same = (s.tass === (info.tass === true || info.tass === 'true')) &&
+                JSON.stringify(s.tassConfig || null) === JSON.stringify(info.tassConfig || null)
+            if (!same) s.update({ tass: info.tass === true || info.tass === 'true', tassConfig: info.tassConfig || null })
+        } catch (err){
+            logger.error(`${err} applying TASS settings`)
+        }
+    }
     async sendSampleData(sample){
         let data = []
         // iterate through all samples, and call "sendData" on each
@@ -338,6 +352,9 @@ export  class Run {
                 $this.samplesheet[index] = newinfo;
                 // get sampel in this.samples 
                 if ($this.samples[sample]){
+                    // TASS is post-processing: apply a changed toggle/config to
+                    // the live barcode sample (re-scores from its BAMs).
+                    $this.applyTassSettings($this.samples[sample], newinfo)
                     try{
                         $this.sendSampleData(sample)
                     } catch(err) {
@@ -418,6 +435,7 @@ export  class Run {
                 // If the mate (R2) newly appeared, update the live Sample so it
                 // re-initializes and re-runs as a proper paired-end classify.
                 if ($this.samples[sample]){
+                    $this.applyTassSettings($this.samples[sample], newinfo)
                     if (pathsChanged){
                         try { await $this.samples[sample].update(newinfo); changed++ }
                         catch(err){ logger.error(`${sample} could not update paths ${err}`) }
@@ -569,7 +587,8 @@ export  class Run {
             template: {
                 database: info.database, classifier: info.classifier, fastp: info.fastp,
                 fastpConfig: info.fastpConfig, minimapDatabase: info.minimapDatabase,
-                brackenConfig: info.brackenConfig, platform: 'oxford', lat: info.lat, lon: info.lon
+                brackenConfig: info.brackenConfig, perseusConfig: info.perseusConfig, platform: 'oxford', lat: info.lat, lon: info.lon,
+                tass: info.tass, tassConfig: info.tassConfig
             }
         }
         const i = this.preprocessCfgs.findIndex((c) => c.group === group)

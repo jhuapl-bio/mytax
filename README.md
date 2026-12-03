@@ -47,50 +47,81 @@ in real time.
 
 ## Requirements
 
-- **Conda** (Miniconda/Mambaforge) — used to create the environment and to install the bioinformatics
-  tools. Mamba is used automatically if present (much faster solver).
-- **Node.js 17+** — supplied by the conda environment (`nodejs=17.4.0`). The optional PhyloPic index
-  rebuild script needs **Node 18+**.
-- **Kraken2** and **KrakenTools** (`combine_kreports.py`) — the classification engine. Installed by the
-  conda env, or one-click from the in-app **Backend dependencies** panel.
+- **One of:** conda/mamba (Miniforge recommended), **or** Python 3.10–3.12 for a plain venv. The
+  installer handles the rest.
 - *(Optional)* **guppy_barcoder** (Oxford Nanopore) for demultiplexing, and **dorado** for basecalling.
 - *(Optional)* An **NVIDIA GPU + CUDA** for GPU-accelerated demux/basecalling (toggle "Enable GPU" in the
   top bar).
 
+Both install methods provide the same toolset: Python + the report scripts' packages, Node 20–22,
+Kraken2, KrakenTools (`combine_kreports.py`), Bracken, fastp, minimap2, samtools, BLAST, entrez-direct,
+jq, gawk and Perseus. Everything builds natively on Linux and macOS, Apple Silicon included.
+
 The app continuously probes for these and shows a cluster of **health lights** in the toolbar — green =
 present, pulsing red = required-but-missing, amber = installing. Hover any light for the reason and a
-one-click install (where the tool is conda-installable).
+one-click install. One-click installs go into whichever environment Mytax2 was installed with.
 
 ---
 
 ## Setup
 
-### 1. Create the Conda environment
+Run the installer from the repo root and pick a method (it asks if you don't pass one):
 
 ```bash
-conda env create -f environment.yml
+bash scripts/install.sh --conda     # conda env "mytax2" from environment.yml (the usual way)
+bash scripts/install.sh --venv      # Python venv at venvs/mytax2 in this repo (no conda needed)
 ```
 
-> ⚠️ On an Apple Silicon (arm64) Mac, force the x86_64 build so the bioinformatics binaries resolve:
->
-> ```bash
-> CONDA_SUBDIR=osx-64 conda env create -f environment.yml
-> ```
+Either way it installs everything, runs `npm install`, and finishes with `scripts/check-env.sh`. It
+records the method and location in `.mytax-env.json` (git-ignored), and the server reads that file at
+startup to put the env's tools on `PATH`. **You don't need to activate anything to run the app.**
 
-### 2. Activate it
+| | conda (`--conda`) | venv (`--venv`) |
+|---|---|---|
+| Env files | `environment.yml` | `requirements.txt` (pip) + `envs/tools.yml` (CLI tools) |
+| Location | conda env `mytax2` (`--name`, or `--prefix DIR`) | `venvs/mytax2` in the repo (`--prefix DIR`) |
+| CLI tools | in the conda env | in `venvs/mytax2/tools`, installed with a downloaded `micromamba` binary |
+| Activate (for your own shell) | `conda activate mytax2` | `source venvs/mytax2/bin/activate` |
 
+Useful options: `--force` (recreate instead of update), `--no-perseus` (skip Perseus/PyTorch),
+`--perseus-db` (build Perseus' NCBI taxonomy now rather than on its first job), `--cpu-torch` (venv on
+Linux without a GPU, avoids multi-GB CUDA wheels), `--python BIN` (venv interpreter), `--skip-npm`.
+See `bash scripts/install.sh --help`.
+
+<details>
+<summary>Manual install (without the script)</summary>
+
+**conda**
 ```bash
+conda env create -f environment.yml      # fast with mamba or conda >= 23.10 (libmamba solver)
 conda activate mytax2
-```
-
-### 3. Install the npm packages
-
-```bash
 npm install
 ```
 
-That's it — the conda env brings Kraken2, KrakenTools, and Node; `npm install` brings the frontend and
-backend JS dependencies.
+**venv** (the CLI tools still need to come from somewhere: `envs/tools.yml` via micromamba/conda,
+Homebrew, or the system)
+```bash
+python3.12 -m venv venvs/mytax2
+venvs/mytax2/bin/pip install -r requirements.txt
+source venvs/mytax2/bin/activate
+npm install
+```
+</details>
+
+### How the server finds its environment
+
+`server/envconfig.mjs` (imported first by `server/index.mjs`) resolves the environment in this order
+and prepends its `bin` directories to `PATH` for every spawned tool:
+
+1. `.mytax-env.json` in the repo root (written by the installer), or the file in `$MYTAX_ENV_FILE`
+2. an activated env: `$VIRTUAL_ENV`, or `$CONDA_PREFIX` (not `base`)
+3. `venvs/mytax2` in the repo, `~/venvs/mytax2`, then a conda env named `mytax2` in the usual conda/miniforge/mamba locations
+   (`$MYTAX_ENV_NAME` changes the name)
+4. otherwise `PATH` as-is
+
+The startup log prints which one it picked, e.g.
+`[mytax] environment: venv at /path/to/mytax/venvs/mytax2 (from .mytax-env.json)`. Run
+`bash scripts/check-env.sh` inside an activated env to see what's present.
 
 ---
 
@@ -199,15 +230,16 @@ Each run is backed by a samplesheet (you can also import a CSV). Columns:
 | `path_2` | Full path to the FASTQ for Illumina read 2 (paired-end only). |
 | `format` | `file` or `directory`. As a UI toggle: when on, the entry auto-detects everything matching the regex pattern and makes **one sample per match** in that directory (e.g. `barcode01`, `barcode02`, …). |
 | `pattern` | Regex used to match items for barcoded runs (optional; default `barcode[0-9]+`). |
-| `classifier` | Classification engine for the sample: `kraken2` (default), `bracken` or `minimap2`. Chosen per-sample and editable/re-runnable afterwards. |
+| `classifier` | Classification engine for the sample: `kraken2` (default), `bracken`, `perseus` or `minimap2`. Chosen per-sample and editable/re-runnable afterwards. |
 | `fastp` | `true`/`false` (default `false`). When on, [fastp](https://github.com/OpenGene/fastp) filters low-quality reads into `<sample>/fastp/…` before the classifier runs. |
 | `minimapDatabase` | FASTA/MMI reference used when `classifier` is `minimap2` (a downloaded reference or any local file). |
+| `perseusConfig` | Optional, `perseus` only: `{ "taxonomyDir": "...", "bin": "..." }` to override where Perseus' ETE3 taxonomy lives and which `perseus` binary runs. Usually omitted. |
 
 ### Per-sample classifiers and fastp
 
 Every sample chooses its own **classifier** and whether to **pre-filter reads with fastp** in the
 add/edit dialog (section _3 · Classifier_). Both are editable on an existing sample — change them and
-hit **rerun** to re-classify with the new settings. All three engines are normalised to emit a
+hit **rerun** to re-classify with the new settings. All four engines are normalised to emit a
 Kraken2-style `.report`, so the sunburst / Sankey / heatmap / map views keep working regardless of
 which one you pick.
 
@@ -216,6 +248,25 @@ which one you pick.
   Kraken2-style report. Requires a **Bracken-built database** (the `databaseXXmers.kmer_distrib` files);
   if they're missing, Mytax2 logs a warning and falls back to the raw Kraken2 report so the run still
   completes.
+- **Perseus** — runs Kraken2, then [Perseus](https://github.com/matnguyen/Perseus)
+  (Nguyen & Schatz, *Bioinformatics*, doi:10.1093/bioinformatics/btag687) scores every per-read
+  Kraken2 call at each canonical rank and keeps it, backs it off to a lineage-consistent ancestor, or
+  marks it unclassified. Perseus is a confidence filter, not a standalone classifier: it reads the
+  Kraken2 per-read output, so the sample still uses a **Kraken2 database**. Mytax2 rebuilds a
+  Kraken2-style report from the Perseus calls (`server/scripts/perseus_to_kreport.py`, reusing the
+  Kraken2 report as the taxonomy tree) and keeps the per-read confidences in
+  `<file>.report.perseus.tsv`. Notes:
+  - Designed for **long reads** (ONT / PacBio HiFi). It runs on short reads but wasn't trained for them.
+  - Needs **NCBI taxids** in the Kraken2 DB. Custom-taxonomy DBs (e.g. flukraken) fail with a clear
+    error instead of silently passing reads through.
+  - Needs an ETE3 copy of the NCBI taxonomy. The first Perseus job builds it (network required) in
+    `~/.config/mytax2/databases/perseus_ete3/`; override with `$MYTAX_PERSEUS_DB` or
+    `perseusConfig.taxonomyDir`, or prebuild with `perseus setup <dir>`.
+  - Installed by both install methods (conda: bioconda `perseus`; venv: the v1.2.0 GitHub release,
+    since PyPI stops at 1.1.2). Skip it with `scripts/install.sh --no-perseus`. To use a `perseus`
+    from somewhere else, set `$MYTAX_PERSEUS_BIN` to that binary.
+  - Each file pays Perseus' model/taxonomy load cost on top of Kraken2 (a few seconds per file on CPU,
+    and it uses CUDA automatically when available).
 - **minimap2** — aligns reads to a FASTA/MMI reference (`map-ont` preset for ONT, `sr` for Illumina)
   and produces a sorted, indexed **BAM** (via `samtools`) as the durable per-file alignment output,
   then converts it to a Kraken2-style report. Provide a `seqid2taxid.map` (two columns:
@@ -230,8 +281,9 @@ which one you pick.
   in `~/.config/mytax2/databases/taxdump/`. It can be auto-pulled from the in-app **Databases** panel
   (`ncbi_taxdump`), the same way as the kraken2 sets.
 
-`fastp`, `minimap2` and `bracken` are installed by the Conda environment and also appear in the in-app
-**Backend dependencies** panel for one-click install.
+`fastp`, `minimap2` and `bracken` are installed by both install methods and also appear in the in-app
+**Backend dependencies** panel for one-click install, which installs into the env Mytax2 runs from.
+`perseus` is included in both `environment.yml` and `requirements.txt`.
 
 ---
 
@@ -621,7 +673,10 @@ WantedBy=multi-user.target
 ```
 
 Adjust the paths/user, then `sudo systemctl enable --now mytax2` and check it with
-`sudo service mytax2 status`.
+`sudo service mytax2 status`. Activation isn't needed for the classifier tools (the server finds the
+env via `.mytax-env.json`), but `node`/`npm` themselves come from the env, so put its bin dirs on
+`PATH`. For example: `/home/minion/miniforge3/envs/mytax2/bin` (conda), or
+`/home/minion/mytax/venvs/mytax2/bin:/home/minion/mytax/venvs/mytax2/tools/bin` (venv).
 
 ### C. Docker
 
@@ -704,9 +759,11 @@ mytax/
 ├── src/                     # Vue 2 + Vuetify frontend (components, assets, services)
 ├── example-data/            # demo barcoded FASTQs + samplesheet
 ├── databases/               # bundled small DBs (flukraken2, mpox, HRSV, marine mito)
-├── scripts/                 # build-phylopic-index.mjs
+├── scripts/                 # install.sh (conda|venv) · check-env.sh · build-phylopic-index.mjs
 ├── Dockerfile · nginx.conf · mytax2.service
-├── environment.yml          # conda env (kraken2, krakentools, node, python, …)
+├── environment.yml          # conda install: everything (kraken2, krakentools, node, python, perseus, …)
+├── requirements.txt         # venv install: Python packages incl. Perseus
+├── envs/tools.yml           # venv install: CLI tools put in <venv>/tools by micromamba
 └── package.json · vue.config.js
 ```
 
