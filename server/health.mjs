@@ -18,9 +18,13 @@
 
 import { exec, spawn } from 'child_process';
 import os from 'os';
+import path from 'path';
 import { logger } from './logger.js';
 import { broadcastToAllActiveConnections } from './messenger.mjs';
 import { resolveTool } from './tools.mjs';
+import { environment } from './envconfig.mjs';
+import { checkTassPython, clearTassPythonCache, tassPython } from './taxtriage.mjs';
+import { retryUnavailableTass } from './tass.mjs';
 
 // Run a shell command and resolve a normalized result. Never rejects.
 function run(cmd, timeout = 9000) {
@@ -118,6 +122,35 @@ export const DEPENDENCIES = [
         description: 'Optional alternative classifier: re-estimates abundances from a Kraken2 run (needs a Bracken-built database).',
     },
     {
+        key: 'perseus',
+        label: 'Perseus',
+        required: false,
+        // MYTAX_PERSEUS_BIN lets Perseus live in its own env (it pulls in
+        // PyTorch); the classifier honours the same variable.
+        bin: process.env.MYTAX_PERSEUS_BIN || 'perseus',
+        version: `${process.env.MYTAX_PERSEUS_BIN || 'perseus'} --version`,
+        conda: ['perseus'],
+        // venv installs use pip; PyPI stops at 1.1.2, so take the 1.2.0 release
+        // (same version bioconda ships) straight from GitHub.
+        pip: ['perseus-metagenomics @ https://github.com/matnguyen/Perseus/archive/refs/tags/v1.2.0.tar.gz'],
+        manual: 'Included by scripts/install.sh (conda or venv). Otherwise: conda install -c conda-forge -c bioconda perseus, or pip install "perseus-metagenomics @ https://github.com/matnguyen/Perseus/archive/refs/tags/v1.2.0.tar.gz"',
+        docs: 'https://github.com/matnguyen/Perseus',
+        description: 'Optional alternative classifier: refines Kraken2 per-read calls with a confidence model, backing off or dropping unreliable fine-rank assignments. Best suited to long reads (ONT/PacBio) and NCBI-taxonomy Kraken2 databases. Downloads an NCBI taxonomy copy on first use.',
+    },
+    {
+        key: 'tass-python',
+        label: 'TASS scoring: Python packages',
+        required: false,
+        bin: null, // checked by importing the modules (see checkDependency)
+        version: null,
+        // pandas / numpy / biopython are already part of the base install
+        conda: ['pysam', 'sourmash', 'scipy', 'seaborn', 'matplotlib-base', 'openpyxl', 'tqdm'],
+        pip: ['pysam', 'sourmash', 'scipy', 'seaborn', 'matplotlib', 'openpyxl', 'tqdm'],
+        manual: 'pip install pysam sourmash scipy seaborn matplotlib openpyxl tqdm biopython pandas numpy   (or: conda install -c conda-forge -c bioconda pysam sourmash scipy seaborn matplotlib-base openpyxl tqdm biopython pandas numpy)',
+        docs: 'https://github.com/jhuapl-bio/taxtriage/blob/main/docs/tass-scoring.md',
+        description: 'Optional: what TaxTriage\'s match_paths.py imports to compute TASS confidence scores for minimap2 samples. The TaxTriage scripts themselves are set up under "TASS scoring (TaxTriage)" above.',
+    },
+    {
         key: 'conda',
         label: 'Conda / Mamba',
         required: false,
@@ -159,6 +192,27 @@ export async function checkDependency(dep) {
     let present = false;
     let binPath = null;
     let source = 'path';
+    if (dep.key === 'tass-python') {
+        // Python modules, not a binary: import them with the interpreter that
+        // runs match_paths.py.
+        const py = await checkTassPython();
+        const installable = !!(dep.conda || dep.pip);
+        const custom = tassPython() !== environment.python && environment.method !== 'system';
+        return {
+            key: dep.key, label: dep.label, required: dep.required,
+            present: py.ok,
+            version: py.ok
+                ? `python ${py.version} · pysam ${py.modules.pysam} · sourmash ${py.modules.sourmash}`
+                : (py.error ? null : `missing: ${py.missing.join(', ')}`),
+            path: py.executable || py.bin,
+            source: 'python',
+            // a separately configured interpreter isn't the env the installer targets
+            installable: installable && !custom,
+            manual: py.error ? `${py.error}. ${dep.manual}` : `missing: ${py.missing.join(', ')}. ${dep.manual}`,
+            docs: dep.docs,
+            description: dep.description,
+        };
+    }
     if (dep.key === 'dorado' || dep.key === 'guppy') {
         const r = await resolveTool(dep.key);
         present = !!r.path;
@@ -185,7 +239,7 @@ export async function checkDependency(dep) {
         version,
         path: binPath,
         source,
-        installable: !!dep.conda,
+        installable: !!(dep.conda || dep.pip),
         manual: dep.manual,
         docs: dep.docs,
         description: dep.description,
@@ -221,6 +275,12 @@ export async function getHealth() {
             mambaPath: (mamba.ok && mamba.stdout) ? mamba.stdout.split('\n')[0].trim() : null,
             env: process.env.CONDA_DEFAULT_ENV || process.env.CONDA_PREFIX || null,
         },
+        // How Mytax2 was installed and where its tools come from (envconfig.mjs).
+        environment: {
+            method: environment.method,   // 'conda' | 'venv' | 'system'
+            prefix: environment.prefix,
+            source: environment.source,
+        },
         dependencies,
         ok: requiredMissing.length === 0,
         requiredMissing,
@@ -243,13 +303,47 @@ function emitLog(key, text) {
     broadcastToAllActiveConnections('installLog', { key, line: text });
 }
 
+// Work out how to install `dep` into the environment Mytax2 is running from:
+//   conda  -> mamba/conda install into that env's prefix (not whatever env
+//             happens to be active)
+//   venv   -> pip for Python packages (dep.pip), otherwise micromamba into
+//             <venv>/tools, where scripts/install.sh put the other CLI tools
+//   system -> the old behaviour: conda/mamba into the active env
+const CHANNELS = ['-c', 'conda-forge', '-c', 'bioconda'];
+async function installPlan(dep) {
+    const env = { ...process.env };
+    if (environment.method === 'venv') {
+        if (dep.pip) {
+            return { mgr: environment.python, args: ['-m', 'pip', 'install', '--upgrade', ...dep.pip], env };
+        }
+        const mm = environment.micromamba || ((await run('command -v micromamba')).stdout.split('\n')[0].trim() || null);
+        if (!mm || !environment.toolsPrefix) {
+            return { error: `This venv has no tools directory. Re-run: bash scripts/install.sh --venv --prefix ${environment.prefix}` };
+        }
+        env.MAMBA_ROOT_PREFIX = path.join(environment.prefix, '.mamba');
+        return { mgr: mm, args: ['install', '-y', '-p', environment.toolsPrefix, ...CHANNELS, ...(dep.conda || [])], env };
+    }
+    if (!dep.conda) {
+        return { error: `${dep.label} can't be installed automatically. ${dep.manual}` };
+    }
+    // Prefer mamba (much faster solver) if it's available, else conda.
+    const hasMamba = (await run('command -v mamba')).ok;
+    const mgr = hasMamba ? 'mamba' : 'conda';
+    if (!(await run(`command -v ${mgr}`)).ok) {
+        return { error: 'Neither conda nor mamba was found on PATH. Install Miniforge, or re-run scripts/install.sh.' };
+    }
+    const target = environment.method === 'conda' ? ['-p', environment.prefix] : [];
+    env.CONDA_CHANNEL_PRIORITY = 'strict';
+    return { mgr, args: ['install', '-y', ...target, ...CHANNELS, ...dep.conda], env };
+}
+
 export async function installDependency(key) {
     const dep = DEPENDENCIES.find(d => d.key === key);
     if (!dep) {
         broadcastToAllActiveConnections('installStatus', { key, ok: false, running: false, error: `Unknown tool '${key}'.` });
         return;
     }
-    if (!dep.conda) {
+    if (!dep.conda && !dep.pip) {
         broadcastToAllActiveConnections('installStatus', {
             key, ok: false, running: false,
             error: `${dep.label} can't be installed automatically. ${dep.manual}`,
@@ -264,20 +358,14 @@ export async function installDependency(key) {
         return;
     }
 
-    // Prefer mamba (much faster solver) if it's available, else conda.
-    const hasMamba = (await run('command -v mamba')).ok;
-    const mgr = hasMamba ? 'mamba' : 'conda';
-    const hasMgr = (await run(`command -v ${mgr}`)).ok;
-    if (!hasMgr) {
-        broadcastToAllActiveConnections('installStatus', {
-            key, ok: false, running: false,
-            error: 'Neither conda nor mamba was found on PATH. Install Miniconda first, then retry.',
-        });
+    const plan = await installPlan(dep);
+    if (plan.error) {
+        broadcastToAllActiveConnections('installStatus', { key, ok: false, running: false, error: plan.error });
         return;
     }
+    const { mgr, args, env } = plan;
 
     _installing = key;
-    const args = ['install', '-y', '-c', 'bioconda', '-c', 'conda-forge', ...dep.conda];
     const cmdline = `${mgr} ${args.join(' ')}`;
 
     broadcastToAllActiveConnections('installStatus', { key, running: true, ok: null, error: null });
@@ -286,7 +374,7 @@ export async function installDependency(key) {
 
     let child;
     try {
-        child = spawn(mgr, args, { env: process.env });
+        child = spawn(mgr, args, { env });
     } catch (err) {
         _installing = null;
         emitLog(key, `\n[error] ${err.message}\n`);
@@ -307,7 +395,8 @@ export async function installDependency(key) {
 
     child.on('exit', async (code) => {
         _installing = null;
-        emitLog(key, `\n[${mgr}] exited with code ${code}\n`);
+        if (key === 'tass-python') { clearTassPythonCache(); if (code === 0) setTimeout(() => retryUnavailableTass(), 0); }
+        emitLog(key, `\n[${path.basename(mgr)}] exited with code ${code}\n`);
         let depNow = null;
         let health = null;
         try {

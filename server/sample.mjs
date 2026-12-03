@@ -14,6 +14,7 @@ import { storage } from './storage.mjs'
 import { scheduler } from './scheduler.mjs'
 import { broadcastToAllActiveConnections, queueSampleUpdate, queueJobUpdate } from './messenger.mjs';
 import { ReportCombiner } from './combiner.mjs'
+import { TassScorer } from './tass.mjs'
 export  class Sample { 
 
     constructor(info, queue){
@@ -53,8 +54,9 @@ export  class Sample {
         this.format = info.format ? info.format : 'file'
         this.pattern = info.pattern
         this.kits = info.kits
-        // Classification engine for this sample: 'kraken2' (default), 'minimap2'
-        // or 'bracken'. Chosen per-sample, editable after the fact, and re-runnable.
+        // Classification engine for this sample: 'kraken2' (default), 'minimap2',
+        // 'bracken' or 'perseus' (kraken2 -> Perseus refinement). Chosen
+        // per-sample, editable after the fact, and re-runnable.
         this.classifier = info.classifier ? info.classifier : 'kraken2'
         // Optional fastp low-quality-read filtering before classification (default off).
         this.fastp = info.fastp === true || info.fastp === 'true'
@@ -62,6 +64,14 @@ export  class Sample {
         // FASTA/MMI reference used when classifier === 'minimap2'.
         this.minimapDatabase = info.minimapDatabase || null
         this.brackenConfig = info.brackenConfig || null
+        // Optional Perseus settings: { taxonomyDir, bin }. Both default sensibly
+        // (see Classifier.buildPerseusCmd), so this is usually null.
+        this.perseusConfig = info.perseusConfig || null
+        // Optional TASS (TaxTriage confidence) scoring of the minimap2
+        // alignments, run per sample after classification (see tass.mjs).
+        // tassConfig: { sampleType, minReads, minmapq, rank, interval, noReadRemoval }
+        this.tass = info.tass === true || info.tass === 'true'
+        this.tassConfig = info.tassConfig || null
         this.samplesheet = {
             sample: this.sample,
             group: this.group,
@@ -80,7 +90,10 @@ export  class Sample {
             fastp: this.fastp,
             fastpConfig: this.fastpConfig,
             minimapDatabase: this.minimapDatabase,
-            brackenConfig: this.brackenConfig
+            brackenConfig: this.brackenConfig,
+            perseusConfig: this.perseusConfig,
+            tass: this.tass,
+            tassConfig: this.tassConfig
         }
         this.database = info.database
         // O(1) "have we seen this file" / "which record is it" lookups. The
@@ -97,6 +110,9 @@ export  class Sample {
             label: this.sample,
             onCombined: () => this.publishFullReport(this.fullreport).catch((err) => logger.error(`${err} publishing combined report for ${this.sample}`))
         })
+        // Sample-level TASS scoring over all of this sample's minimap2 BAMs.
+        // Debounced + single-flight, on its own queue (not the classify queue).
+        this.tassScorer = new TassScorer(this)
 
     }
 
@@ -528,6 +544,7 @@ export  class Sample {
         classifier.sample.fastpConfig = this.fastpConfig
         classifier.sample.minimapDatabase = this.minimapDatabase
         classifier.sample.brackenConfig = this.brackenConfig
+        classifier.sample.perseusConfig = this.perseusConfig
         classifier.generateKrakenCommand()
         return classifier
     }
@@ -554,6 +571,7 @@ export  class Sample {
             fastpConfig: this.fastpConfig,
             minimapDatabase: this.minimapDatabase,
             brackenConfig: this.brackenConfig,
+            perseusConfig: this.perseusConfig,
             outputdir: this.outputdir,
             gpu: process.env.GPU,
             priority: ( priority ? priority : 0)
@@ -565,6 +583,9 @@ export  class Sample {
         // merged into full.report. fresh === false: historical, nothing new on
         // disk, just (re)publish what is there.
         classifier.onReportReady = (fresh) => {
+            // A finished (or already-finished) minimap2 BAM: let the sample's
+            // TASS scorer know. It decides whether/when to re-score.
+            try { this.tassScorer.notify(fresh) } catch (err) { logger.error(`${err} notifying TASS scorer for ${this.sample}`) }
             if (fresh === false) return this.publishFullReport(this.fullreport)
             return this.combiner.request(classifier.reportPath, { rebuild: !!classifier.overwrite })
         }
@@ -707,6 +728,10 @@ export  class Sample {
             classifier: this.classifier,
             database: this.classifier === 'minimap2' ? (this.minimapDatabase || this.database) : this.database
         }
+        // TASS scoring state + a few top hits (the full table is fetched on
+        // demand with the `getTass` socket message).
+        const tass = this.tassScorer ? this.tassScorer.statusForWire() : null
+        if (tass) status.tass = tass
         if (send){
             const $this = this
             // iterate through all queueList jobs, check if they are running, if they are then update the status and emit status
@@ -897,6 +922,8 @@ export  class Sample {
             }
         } else {
             logger.info(`stopping All jobs  for sample ${this.sample} `)
+            // a stop-all also stops this sample's pending/running TASS pass
+            try { if (this.tassScorer) this.tassScorer.cancel({ quiet: true }) } catch (e) { logger.error(`${e} cancelling TASS`) }
             // get storage.queue length and iterate through all jobs and stop them
             if (this.queueList.length > 0) {
                 this.fullstop = true
@@ -948,6 +975,14 @@ export  class Sample {
     // So we can go back to simply reporting the truth every time and let the
     // transport layer worry about pacing. A steady-state update is a few KB.
     // ---------------------------------------------------------------------
+    // Status-only refresh (no report body), e.g. for TASS state changes.
+    pushStatus(){
+        try {
+            queueSampleUpdate(this.run, this.sample, { status: this.getStatus() })
+        } catch (err){
+            logger.error(`${err} error in publishing sample status`)
+        }
+    }
     sendData(){
         try{
             // (Intentionally not logged — this fires after every classified file
@@ -990,6 +1025,7 @@ export  class Sample {
     async deleteReports(){    
         // remove the outputdir
         try { this.combiner.reset() } catch (e) { /* ignore */ }
+        try { this.tassScorer.reset() } catch (e) { /* ignore */ }
         this._fullCheck = null
         try{
             await rmDir(this.outputdir)
@@ -1043,6 +1079,7 @@ export  class Sample {
             }
                      
         }
+        const prevTass = { tass: this.tass, tassConfig: this.tassConfig, classifier: this.classifier, minimapDatabase: this.minimapDatabase }
         for (let key in info){
             // never overwrite a known path with an undefined/null value coming from a
             // metadata-only update
@@ -1052,6 +1089,11 @@ export  class Sample {
         // keep the samplesheet projection in sync with any new metadata (lat/long, etc.)
         this.samplesheet = { ...this.samplesheet, ...info, sample: this.sample, group: this.group, label: this.label, path_1: this.path_1, path_2: this.path_2 }
         this.updateQueueRecords()
+        // TASS toggled / re-configured: (re)score from the BAMs already on disk.
+        if ('tass' in info || 'tassConfig' in info || 'classifier' in info){
+            this.tass = this.tass === true || this.tass === 'true'
+            try { this.tassScorer.onSettingsChanged(prevTass) } catch (err){ logger.error(`${err} applying TASS settings for ${this.sample}`) }
+        }
 
         return
     } 

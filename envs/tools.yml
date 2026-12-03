@@ -1,0 +1,28 @@
+# Command-line tools for the venv install (bash scripts/install.sh --venv).
+#
+# pip can't provide these (they're compiled binaries, and KrakenTools isn't on
+# PyPI), so the installer drops them into <venv>/tools with micromamba, a
+# single self-contained binary. No conda installation or base env is needed,
+# and the venv's `activate` script puts <venv>/tools/bin on PATH *after* the
+# venv's own bin, so `python` is still the venv's Python.
+#
+# Keep in sync with the "command-line tools" block of ../environment.yml.
+name: mytax2-tools
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - nodejs>=20,<23
+  - kraken2>=2.1.3
+  - krakentools
+  - bracken
+  - fastp
+  - minimap2
+  - samtools
+  - blast
+  - entrez-direct
+  - jq
+  - gawk
+  - make
+  - bzip2

@@ -12,7 +12,7 @@ export function dbEngineLabel(db) {
   const t = db && db.type
   if (t === 'minimap2') return 'minimap2 reference (FASTA/MMI)'
   if (t === 'taxdump') return 'NCBI taxonomy (support resource, not a classifier)'
-  return 'Kraken2 / Bracken index'
+  return 'Kraken2 index (Kraken2 / Bracken / Perseus)'
 }
 
 // -> { state, icon, color, label, tip }

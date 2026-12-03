@@ -28,6 +28,20 @@
             class="mtx-stat-rank-select"
           ></v-select>
         </div>
+        <!-- Only offered when at least one sample in view has TASS scores -->
+        <div v-if="tassSampleCount" class="mtx-stat mtx-stat-tass" :class="{ 'mtx-stat-tass--on': showTass }">
+          <span class="k">TASS confidence <InfoIcon text="Overlay TaxTriage TASS confidence scores (0–100) on genus and species cells of samples scored with TASS (minimap2 samples with TASS on). More overlay options appear above the plot once it is on." /></span>
+          <v-tooltip bottom max-width="320">
+            <template v-slot:activator="{ on, attrs }">
+              <button v-bind="attrs" v-on="on" class="mtx-tass-btn" :class="{ on: showTass }" @click="showTass = !showTass">
+                <v-icon small :color="showTass ? '#14532d' : 'white'">{{ showTass ? 'mdi-shield-check' : 'mdi-shield-outline' }}</v-icon>
+                <span>{{ showTass ? 'Overlay on' : 'Show overlay' }}</span>
+              </button>
+            </template>
+            <span>{{ showTass ? 'Hide' : 'Show' }} TASS scores on the heatmap cells. {{ tassSampleCount }} of {{ sampleKeys.length }} sample(s) have scores.</span>
+          </v-tooltip>
+          <span class="mtx-stat-tass-sub">{{ tassSampleCount }} of {{ sampleKeys.length }} scored · {{ tassPassingTotal }} passing</span>
+        </div>
       </div>
     </section>
 
@@ -41,15 +55,33 @@
         :selectedTaxid="selectedTaxid"
         :legendPlacement="legendPlacement"
         :socket="socket"
+        :tassData="tassBySample"
+        :tassOn.sync="showTass"
+        @open-tass="openTass"
       />
       <div v-else class="mtx-heatmap-blank">No samples loaded yet.</div>
     </section>
+
+    <!-- full TASS table for one sample, opened from a badge / sample marker -->
+    <v-dialog v-model="tassDialog" max-width="980" scrollable>
+      <TassResults
+        v-if="tassDialog && tassOpen"
+        :key="tassOpen.sample + '|' + (tassOpen.filter || '')"
+        :sample="tassOpen.sample"
+        :label="$sampleLabel ? $sampleLabel(tassOpen.sample) : tassOpen.sample"
+        :run="run || ''"
+        :socket="socket"
+        :initialFilter="tassOpen.filter || ''"
+        @close="tassDialog = false"
+      />
+    </v-dialog>
   </v-container>
 </template>
 
 <script>
 import Plates from '@/components/Plates.vue'
 import InfoIcon from '@/components/InfoIcon.vue'
+import TassResults from '@/components/TassResults.vue'
 import taxaSource from '@/mixins/taxaSource'
 
 export default {
@@ -57,7 +89,7 @@ export default {
   // Store-backed data source: supplies `sampleData` on demand from the
   // columnar store instead of receiving every parsed row as a prop.
   mixins: [taxaSource],
-  components: { Plates, InfoIcon },
+  components: { Plates, InfoIcon, TassResults },
   // `samples` / `taxaQuery` / `storeTick` arrive via the taxaSource mixin;
   // `sampleData` is derived from the store there rather than passed in.
   props: ['socket', 'namesData', 'selectedsamples', 'sampleMeta', 'run', 'bundleconfig', 'fullsize'],
@@ -68,6 +100,12 @@ export default {
       selectedTaxid: 0,
       selectedAttribute: 'G',
       legendPlacement: 'bottom',
+      // TASS overlay: sample -> { taxid -> { tass, passes, name } }, built from
+      // the on-demand `getTass` results. Off by default; remembered per browser.
+      tassBySample: {},
+      tassDialog: false,
+      tassOpen: null,
+      showTass: (() => { try { return localStorage.getItem('mtx.heatmap.showTass') === '1' } catch (e) { return false } })(),
       ranks: [
         { text: 'Domain', value: 'D' }, { text: 'Phylum', value: 'P' },
         { text: 'Class', value: 'C' }, { text: 'Order', value: 'O' },
@@ -83,8 +121,83 @@ export default {
     sampleKeys() {
       return Object.keys(this.sampleData || {})
     },
+    tassSampleCount() {
+      return this.sampleKeys.filter((k) => this.tassBySample[k] && Object.keys(this.tassBySample[k].scores).length).length
+    },
+    tassPassingTotal() {
+      return this.sampleKeys.reduce((n, k) => n + ((this.tassBySample[k] && this.tassBySample[k].passing) || 0), 0)
+    },
+  },
+  mounted() {
+    this.bindTass()
+    this.requestTass(true)
+    // TASS passes finish independently of report updates; refresh periodically
+    // while the overlay is on (cheap: one small reply per scored sample).
+    this._tassTimer = setInterval(() => { if (this.showTass) this.requestTass(true) }, 30000)
+  },
+  beforeDestroy() {
+    if (this._tassTimer) clearInterval(this._tassTimer)
+    if (this._tassBound && typeof this._tassBound.off === 'function') this._tassBound.off('tassResult', this._onTass)
+  },
+  methods: {
+    bindTass() {
+      const sock = this.socket
+      if (!sock || typeof sock.on !== 'function' || this._tassBound === sock) return
+      if (this._tassBound && typeof this._tassBound.off === 'function') this._tassBound.off('tassResult', this._onTass)
+      this._onTass = (e) => {
+        if (!e || !e.sample || (this.run && e.run && e.run !== this.run)) return
+        const r = e.result
+        if (!r || !Array.isArray(r.organisms)) {
+          if (this.tassBySample[e.sample]) this.$delete(this.tassBySample, e.sample)
+          return
+        }
+        const th = r.threshold
+        const scores = {}
+        const put = (o) => {
+          if (!o || o.key == null || o.tass == null) return
+          scores[String(o.key)] = {
+            tass: o.tass, passes: th == null ? null : o.tass >= th, name: o.name, reads: o.reads,
+            coverage: o.coverage, depth: o.depth, mapq: o.mapq, category: o.category, highCons: !!o.highCons
+          }
+        }
+        r.organisms.forEach((o) => {
+          put(o)
+          ;(o.members || []).forEach((m) => { put(m); (m.strains || []).forEach(put) })
+        })
+        const prev = this.tassBySample[e.sample]
+        if (prev && prev.updatedAt === r.updatedAt) return
+        this.$set(this.tassBySample, e.sample, {
+          groups: r.organisms.map((o) => ({ key: String(o.key), name: o.name, tass: o.tass })),
+          updatedAt: r.updatedAt, threshold: th, sampleType: r.sampleType, scores,
+          organisms: r.organisms.length, passing: r.passing, alignedReads: r.alignedReads, totalReads: r.totalReads
+        })
+      }
+      sock.on('tassResult', this._onTass)
+      this._tassBound = sock
+    },
+    openTass({ sample, filter } = {}) {
+      if (!sample) return
+      this.tassOpen = { sample, filter: filter || '' }
+      this.tassDialog = true
+    },
+    // Ask the server for each visible sample's TASS result (throttled unless forced).
+    requestTass(force) {
+      const sock = this.socket
+      if (!sock || typeof sock.emit !== 'function' || !this.run) return
+      const now = Date.now()
+      if (!force && this._tassAsked && now - this._tassAsked < 15000) return
+      this._tassAsked = now
+      this.sampleKeys.forEach((sample) => sock.emit('getTass', { run: this.run, sample }))
+    },
   },
   watch: {
+    socket() { this.bindTass(); this.requestTass(true) },
+    run() { this.tassBySample = {}; this.requestTass(true) },
+    sampleKeys(n, o) { if ((n || []).length !== (o || []).length) this.requestTass(true) },
+    showTass(v) {
+      try { localStorage.setItem('mtx.heatmap.showTass', v ? '1' : '0') } catch (e) { /* storage unavailable */ }
+      if (v) this.requestTass(true)
+    },
     // Was `sampleData: { deep: true }`. Deep-watching an object of row arrays
     // meant Vue traversed every row of every sample just to decide whether this
     // handler should run -- on every arriving report. `storeTick` is one
@@ -92,6 +205,8 @@ export default {
     storeTick: {
       immediate: true,
       handler() {
+        // new report data usually means a TASS pass will follow soon
+        if (this.showTass) this.requestTass(false)
         const val = this.sampleData
         // Keep the rank list in sync with what's present in the data, preserving
         // distinct subspecies depth ranks (S1, S2, S3, ...).
@@ -195,6 +310,20 @@ export default {
 }
 .mtx-stat-rank-select ::v-deep .v-icon { color: rgba(255,255,255,.7) !important; font-size: 18px !important; }
 .mtx-stat-rank-select ::v-deep .v-text-field__details { display: none; }
+
+.mtx-stat-tass { min-width: 150px; transition: background .15s, border-color .15s; }
+.mtx-stat-tass--on { background: rgba(134, 239, 172, .22); border-color: rgba(187, 247, 208, .7); }
+.mtx-tass-btn {
+  display: inline-flex; align-items: center; gap: 6px; margin-top: 4px;
+  padding: 4px 12px 4px 9px; border-radius: 999px; cursor: pointer;
+  font-size: 13px; font-weight: 700; color: #fff;
+  background: rgba(255,255,255,.12); border: 1.5px solid rgba(255,255,255,.75);
+  transition: background .15s, color .15s, transform .1s;
+}
+.mtx-tass-btn:hover { background: rgba(255,255,255,.26); }
+.mtx-tass-btn:active { transform: scale(.97); }
+.mtx-tass-btn.on { background: #dcfce7; color: #14532d; border-color: #bbf7d0; }
+.mtx-stat-tass-sub { font-size: 10px; opacity: .9; margin-top: 4px; }
 
 .mtx-heat-body {
   background: #fff;

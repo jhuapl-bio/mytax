@@ -1,5 +1,6 @@
 
 import path, { dirname } from 'path'
+import os from 'os'
 import { fileURLToPath } from 'url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -53,7 +54,8 @@ export  class Classifier {
         this.sampleReport = sample.reportPath
         this.database = sample.database
         // Which classification engine to run for this sample: 'kraken2' (default),
-        // 'minimap2' (reference alignment) or 'bracken' (kraken2 -> bracken chain).
+        // 'minimap2' (reference alignment), 'bracken' (kraken2 -> bracken chain)
+        // or 'perseus' (kraken2 -> Perseus confidence refinement).
         this.classifier = (sample.classifier || 'kraken2')
         // Optional low-quality-read filtering with fastp BEFORE classification.
         this.fastp = sample.fastp === true || sample.fastp === 'true'
@@ -118,6 +120,10 @@ export  class Classifier {
         // sample/run summaries (sequencing yield per file).
         const y = str.match(/([\d,]+)\s+sequences\s+\(([\d.]+)\s*Mbp\)\s+processed/)
         if (y) this.processed = { reads: Number(y[1].replace(/,/g, '')), mbp: Number(y[2]) }
+        // perseus_to_kreport.py: "N reads: K kept at Kraken2 call, B backed off
+        // to a higher rank, D made unclassified by Perseus, ..."
+        const p = str.match(/perseus convert: (\d+) reads: (\d+) kept[^,]*, (\d+) backed off[^,]*, (\d+) made unclassified/)
+        if (p) this.summary = `${this.summary ? this.summary + ' — ' : ''}Perseus: ${p[2]} kept, ${p[3]} backed off, ${p[4]} dropped`
     }
     tailLogs(n){
         return this.status.logs.slice(-n).join(' ').replace(/\s+/g, ' ').trim().slice(0, 400)
@@ -411,7 +417,8 @@ export  class Classifier {
     //
     //   [ mkdir ] &&
     //   [ fastp (optional low-quality read filtering) ] &&
-    //   [ kraken2 | (kraken2 -> bracken) | (minimap2 -> kreport) ] &&
+    //   [ kraken2 | (kraken2 -> bracken) | (kraken2 -> perseus -> kreport)
+    //     | (minimap2 -> kreport) ] &&
     //   [ combine_kreports.py -> full.report ]
     //
     // Every classifier is normalised so it writes a Kraken2-style report to
@@ -449,6 +456,8 @@ export  class Classifier {
             steps.push(this.buildMinimap2Cmd(input1, input2, paired, threads))
         } else if (classifier === 'bracken'){
             steps.push(this.buildBrackenCmd(input1, input2, paired, threads, fastpUsed))
+        } else if (classifier === 'perseus'){
+            steps.push(this.buildPerseusCmd(input1, input2, paired, threads, fastpUsed))
         } else {
             steps.push(this.buildKraken2Cmd(input1, input2, paired, fastpUsed, this.sampleReport))
         }
@@ -538,6 +547,75 @@ export  class Classifier {
         const thresh = (bcfg.threshold !== undefined && bcfg.threshold !== null && bcfg.threshold !== '') ? bcfg.threshold : 10
         const bracken = `bracken -d '${dbpath}' -i "${k2report}" -o "${this.sampleReport}.bracken" -w "${this.sampleReport}" -r ${readlen} -l ${level} -t ${thresh}`
         return `${kcmd} && ( if ls '${dbpath}'/database*mers.kmer_distrib >/dev/null 2>&1 || ls '${dbpath}'/*kmer_distrib >/dev/null 2>&1; then ${bracken}; else echo "WARNING: no Bracken kmer_distrib files in '${dbpath}'; falling back to kraken2 report" >&2; cp "${k2report}" "${this.sampleReport}"; fi )`
+    }
+    // perseus: Kraken2 followed by Perseus (github.com/matnguyen/Perseus), a
+    // CNN that scores each Kraken2 per-read call at every canonical rank and
+    // keeps it, backs it off to a lineage-consistent ancestor, or makes it
+    // unclassified. Perseus is NOT a standalone classifier: it consumes the
+    // per-read Kraken2 output (with the k-mer string), so the chain is
+    //
+    //   kraken2 (--out) -> perseus extract -> perseus filter
+    //     -> perseus_to_kreport.py (rebuilds a Kraken2-style report, reusing
+    //        the Kraken2 report as the taxonomy tree) -> this.sampleReport
+    //
+    // Perseus needs an ETE3 copy of the NCBI taxonomy. It's looked up in
+    // perseusConfig.taxonomyDir, $MYTAX_PERSEUS_DB, or
+    // ~/.config/mytax2/databases/perseus_ete3, and built there once (needs
+    // network) by the first job that finds it missing. Built in a temp dir and
+    // moved into place so parallel jobs never see a half-written database.
+    //
+    // The binary is `perseus` on PATH unless perseusConfig.bin /
+    // $MYTAX_PERSEUS_BIN points elsewhere (e.g. a separate conda env, since
+    // Perseus pulls in PyTorch).
+    //
+    // Each job gets its own TMPDIR: `perseus extract` copies the ETE3 DB into
+    // mkdtemp() dirs and, on exit, deletes EVERY /tmp/perseus_ete3db_* — with
+    // a shared /tmp that would pull the DB out from under a concurrent job.
+    buildPerseusCmd(input1, input2, paired, threads, fastpUsed){
+        const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
+        const k2report = `${this.sampleReport}.k2`
+        const kcmd = this.buildKraken2Cmd(input1, input2, paired, fastpUsed, k2report)
+        const k2out = `${k2report}.out`
+        const pcfg = this.sample.perseusConfig || {}
+        const taxdb = pcfg.taxonomyDir || process.env.MYTAX_PERSEUS_DB ||
+            path.join(os.homedir(), '.config', 'mytax2', 'databases', 'perseus_ete3')
+        const bin = q(pcfg.bin || process.env.MYTAX_PERSEUS_BIN || 'perseus')
+        const perseusOut = `${this.sampleReport}.perseus.tsv`
+        const work = `${this.sampleReport}.perseus_tmp`
+        const shards = path.join(work, 'shards')
+        const conv = path.join(__dirname, 'scripts', 'perseus_to_kreport.py')
+        const workers = Math.max(1, Math.min(Number(threads) || 1, 4))
+        const fname = path.basename(input1)
+        const log = (msg) => `echo "[mytax] perseus [$(date +%H:%M:%S) +$SECONDS s] ${fname}: ${msg}"`
+        const sqlite = path.join(taxdb, 'taxa.sqlite')
+
+        // One-time ETE3 taxonomy setup (atomic: temp dir beside the target, then mv).
+        const setup = `( [ -s ${q(sqlite)} ] || ( ` +
+            `${log(`ETE3 taxonomy not found at ${taxdb}; downloading NCBI taxonomy (one-time)…`)}; ` +
+            `mkdir -p ${q(taxdb)} && tmp=$(mktemp -d ${q(taxdb + '.setup.XXXXXX')}) && ` +
+            `( cd "$tmp" && ${bin} setup "$tmp/db" ) && ` +
+            `( [ ! -f "$tmp/db/taxa.sqlite.traverse.pkl" ] || mv "$tmp/db/taxa.sqlite.traverse.pkl" ${q(taxdb)}/ ) && ` +
+            `mv "$tmp/db/taxa.sqlite" ${q(sqlite)}; rc=$?; rm -rf "$tmp"; ` +
+            `[ $rc -eq 0 ] || ${log(`ERROR: could not build the Perseus taxonomy at ${taxdb}. Run '${bin.replace(/'/g, '')} setup ${taxdb}' manually (needs network).`)} >&2; exit $rc ) )`
+
+        const refine = `( mkdir -p ${q(work)} && rm -rf ${q(shards)} && ` +
+            `if grep -q '^C' ${q(k2out)} 2>/dev/null; then ` +
+                `${log(`step 1/3: extracting k-mer features from Kraken2 output`)} && ` +
+                `TMPDIR=${q(work)} ${bin} extract ${q(k2out)} ${q(shards)} ${q(taxdb)} --threads ${Number(threads) || 1} && ` +
+                `if ! ls ${q(shards)}/*.pt >/dev/null 2>&1; then ` +
+                    `${log(`ERROR: Perseus scored none of the classified reads. The Kraken2 database taxids are probably not NCBI taxids (custom taxonomy DBs are not supported by Perseus).`)} >&2; false; ` +
+                `else ` +
+                    `${log(`step 2/3: scoring calls with the Perseus model`)} && ` +
+                    `TMPDIR=${q(work)} ${bin} filter ${q(shards)} ${q(k2out)} ${q(perseusOut)} ${q(taxdb)} --num-workers ${workers} && ` +
+                    `${log(`step 3/3: rebuilding Kraken2-style report from Perseus calls`)} && ` +
+                    `python3 ${q(conv)} --kreport ${q(k2report)} --perseus ${q(perseusOut)} --report ${q(this.sampleReport)}; ` +
+                `fi; ` +
+            `else ` +
+                `${log(`no Kraken2-classified reads; nothing for Perseus to refine, using the Kraken2 report`)} && ` +
+                `cp ${q(k2report)} ${q(this.sampleReport)}; ` +
+            `fi; rc=$?; rm -rf ${q(work)}; exit $rc )`
+
+        return [kcmd, setup, refine, log('finished')].join(' && ')
     }
     // minimap2: align reads to a FASTA/MMI reference producing a sorted+indexed
     // BAM (via samtools), then convert the BAM alignments into a Kraken2-style

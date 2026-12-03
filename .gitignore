@@ -28,3 +28,8 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 guppy*
+
+# written by scripts/install.sh (local install method/location)
+.mytax-env.json
+# local Python venvs (scripts/install.sh --venv)
+venvs/

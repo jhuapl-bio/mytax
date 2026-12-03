@@ -231,6 +231,13 @@
                                                     </template>
                                                     <span>{{ classifierInfo(item).tip }}</span>
                                                 </v-tooltip>
+                                                <v-tooltip bottom v-if="item.status && item.status.tass && (item.status.tass.enabled || item.status.tass.top)">
+                                                    <template v-slot:activator="{ on }">
+                                                        <v-icon v-on="on" x-small class="mtx-st-tass" :color="tassIcon(item.status.tass).color"
+                                                            @click="openTass(item.sample)">{{ tassIcon(item.status.tass).icon }}</v-icon>
+                                                    </template>
+                                                    <span>{{ tassIcon(item.status.tass).tip }}</span>
+                                                </v-tooltip>
                                                 <v-tooltip bottom v-if="!offlineMode && isStale(item.sample)">
                                                     <template v-slot:activator="{ on }">
                                                         <v-icon v-on="on" small color="amber darken-3" class="mtx-st-stale-ico"
@@ -624,10 +631,60 @@
                             Runs Kraken2 then Bracken to re-estimate abundances. Needs a Bracken-built
                             database (kmer_distrib files); if absent, the Kraken2 report is used.
                         </div>
+                        <div class="mtx-hint mb-2" v-else-if="editedItem.classifier === 'perseus'">
+                            Runs Kraken2, then Perseus scores each read's call at every rank and keeps it,
+                            backs it off to a higher rank, or marks it unclassified. Built for long reads
+                            (ONT/PacBio) and NCBI-taxonomy Kraken2 databases (custom-taxonomy DBs such as
+                            flukraken won't work). Needs <code>perseus</code> installed; the first run
+                            downloads an NCBI taxonomy copy. Per-read confidences are kept in
+                            <code>*.perseus.tsv</code> beside each report.
+                        </div>
                         <div class="mtx-hint mb-2" v-else-if="editedItem.classifier === 'minimap2'">
                             Aligns reads to a FASTA/MMI reference. Drop a <code>seqid2taxid.map</code>
                             next to the reference for true NCBI taxids (otherwise per-reference tallies).
                         </div>
+                        <!-- TASS (TaxTriage confidence) scoring: minimap2 only -->
+                        <v-sheet v-if="editedItem.classifier === 'minimap2'" outlined rounded class="mtx-tass-opt mb-2">
+                            <div class="d-flex align-center">
+                                <v-icon :color="editedItem.tass ? 'green darken-2' : 'grey'" class="mr-3">mdi-shield-check-outline</v-icon>
+                                <div class="flex-grow-1">
+                                    <div style="font-weight:600;font-size:13px;">TASS confidence scores (TaxTriage)</div>
+                                    <div class="mtx-hint">
+                                        After files are aligned, score each detected organism 0–100 with TaxTriage's
+                                        <code>match_paths.py</code> (breadth, Gini, MinHash, MAPQ…). Runs per sample on its own
+                                        queue and re-scores as reads keep arriving.
+                                    </div>
+                                </div>
+                                <v-switch v-model="editedItem.tass" inset hide-details class="ma-0 pa-0"></v-switch>
+                            </div>
+                            <template v-if="editedItem.tass">
+                                <v-row dense class="mt-2">
+                                    <v-col cols="6" md="3">
+                                        <v-select v-model="editedItem.tassConfig.sampleType" :items="tassSampleTypes" label="Sample type"
+                                            dense outlined hide-details></v-select>
+                                    </v-col>
+                                    <v-col cols="6" md="3">
+                                        <v-text-field v-model.number="editedItem.tassConfig.minReads" type="number" min="1" label="Min reads"
+                                            dense outlined hide-details></v-text-field>
+                                    </v-col>
+                                    <v-col cols="6" md="3">
+                                        <v-text-field v-model.number="editedItem.tassConfig.minmapq" type="number" min="0" max="60" label="Min MAPQ"
+                                            dense outlined hide-details></v-text-field>
+                                    </v-col>
+                                    <v-col cols="6" md="3">
+                                        <v-text-field v-model.number="editedItem.tassConfig.interval" type="number" min="0" label="Re-score every (s)"
+                                            dense outlined hide-details></v-text-field>
+                                    </v-col>
+                                </v-row>
+                                <div class="mtx-tass-ready" :class="tassReady.ok ? 'mtx-tass-ready--ok' : 'mtx-tass-ready--no'">
+                                    <v-icon x-small class="mr-1" :color="tassReady.ok ? 'green darken-1' : 'orange darken-2'">
+                                        {{ tassReady.ok ? 'mdi-check-circle' : 'mdi-alert-circle-outline' }}
+                                    </v-icon>
+                                    <span class="flex-grow-1">{{ tassReady.text }}</span>
+                                    <v-btn x-small text class="ml-1" @click="$emit('openTools', 'tass')">Set up…</v-btn>
+                                </div>
+                            </template>
+                        </v-sheet>
                         <!-- fastp low-quality read filtering (default off) -->
                         <div class="d-flex align-center mt-1 mb-1">
                             <v-icon :color="editedItem.fastp ? 'green darken-1' : 'grey'" class="mr-3">
@@ -645,7 +702,7 @@
                         <!-- ===== 4. Reference database ===== -->
                         <div class="mtx-sec-label mt-3">4 · Reference {{ editedItem.classifier === 'minimap2' ? 'reference (FASTA/MMI)' : 'database' }}</div>
 
-                        <!-- Kraken2 / Bracken: kraken2 index directory -->
+                        <!-- Kraken2 / Bracken / Perseus: kraken2 index directory -->
                         <template v-if="editedItem.classifier !== 'minimap2'">
                             <v-switch
                                 v-model="toggleDatabases"
@@ -981,6 +1038,20 @@
                 @close="dialogSampleSummary = false"
                 @open-jobs="(s) => { dialogSampleSummary = false; selectedQueueSample = s; dialogJobs = true }"
                 @rerun="(s) => start(-1, s)"
+                @open-tass="(s) => { dialogSampleSummary = false; openTass(s) }"
+            />
+        </v-dialog>
+        <v-dialog v-model="dialogTass" max-width="980" scrollable>
+            <TassResults
+                v-if="dialogTass && tassItem"
+                :sample="tassItem.sample"
+                :label="tassItem.label"
+                :run="selectedRun || ''"
+                :socket="socketReady ? socket : null"
+                :live="tassItem.live"
+                :online="!offlineMode"
+                @close="dialogTass = false"
+                @open-tools="dialogTass = false; $emit('openTools', 'tass')"
             />
         </v-dialog>
         <v-dialog v-model="dialogRunSummary" max-width="920" scrollable>
@@ -1211,6 +1282,7 @@
   import LogViewer from '@/components/LogViewer'
   import DatabaseCard from '@/components/DatabaseCard'
   import SampleSummary from '@/components/SampleSummary'
+  import TassResults from '@/components/TassResults'
   import RunSummary from '@/components/RunSummary'
   import { makeMatcher } from '@/utils/format'
   import { dbStatus, findDbByPath } from '@/utils/databases'
@@ -1246,7 +1318,9 @@
         "sampleMeta",
         "pairWatches",
         "tools",
-        "preprocess"
+        "preprocess",
+        "socket",
+        "taxtriage"
     ],
     components: {
         VueJsonToCsv,
@@ -1255,6 +1329,7 @@
         DatabaseCard,
         SampleSummary,
         RunSummary,
+        TassResults,
     },
     updated: function(){
       const $this = this;
@@ -1267,6 +1342,9 @@
     watch: {
       dialog (val) {
         val || this.closeItem()
+      },
+      socket () {
+        this.bindSocket()
       },
       // Reload the per-run "needs rerun" flags whenever the selected run changes.
       selectedRun (){
@@ -1450,7 +1528,7 @@
             }
             return [];
         },
-        // Split the DB list by engine: kraken2/bracken use kraken2 index dirs,
+        // Split the DB list by engine: kraken2/bracken/perseus use kraken2 index dirs,
         // minimap2 uses FASTA/MMI reference files (type: 'minimap2'). Entries with
         // no `type` are treated as kraken2 for backwards compatibility.
         kraken2Databases() {
@@ -1741,6 +1819,30 @@
             if (!this.searchIsolate) return 'off'
             return `${this.search || ''}|${(this.selectedsamplesAll || []).map((s) => s.sample).join(',')}`
         },
+        socketReady(){
+            return !!(this.socket && typeof this.socket.emit === 'function' && typeof this.socket.on === 'function')
+        },
+        tassItem(){
+            const name = this.tassSample
+            if (!name) return null
+            const row = (this.selectedsamplesAll || []).find((s) => s.sample === name) || {}
+            const h = this.sampleHierarchy(name)
+            return { sample: name, label: h.group ? `${h.group} / ${h.label || name}` : (h.label || name), live: (row.status && row.status.tass) || null }
+        },
+        tassSampleTypes(){
+            const t = (this.taxtriage && this.taxtriage.sampleTypes) || ['unknown', 'blood', 'csf', 'sterile', 'nasal', 'oral', 'sputum', 'lung', 'gut', 'stool', 'skin', 'abscess', 'ear', 'urine', 'vaginal']
+            return t.map((v) => ({ text: v === 'unknown' ? 'unknown / environmental' : v, value: v }))
+        },
+        // Is the server able to run TASS? (TaxTriage checkout + Python packages)
+        tassReady(){
+            const t = this.taxtriage || {}
+            if (!t.ts) return { ok: false, text: 'Checking the server for TaxTriage…' }
+            if (!t.present) return { ok: false, text: 'TaxTriage not found on the server — download it or point to a local checkout / submodule. Scoring waits until it is set up.' }
+            if (t.python && !t.python.ok) return { ok: false, text: `TaxTriage found, but Python is missing: ${(t.python.missing || []).join(', ') || t.python.error}.` }
+            if (!t.pathogens) return { ok: false, text: 'TaxTriage found, but no pathogen sheet.' }
+            const v = t.version || {}
+            return { ok: true, text: `TaxTriage ready (${t.source === 'submodule' ? 'submodule' : t.source === 'managed' ? 'downloaded' : 'local'}${v.describe || v.commit ? ` @ ${v.describe || v.commit}` : ''}).` }
+        },
         summaryItem(){
             const name = this.summarySample
             if (!name) return null
@@ -2026,6 +2128,7 @@
           classifierOptions: [
             { text: 'Kraken2 (default)', value: 'kraken2' },
             { text: 'Bracken (Kraken2 → Bracken)', value: 'bracken' },
+            { text: 'Perseus (Kraken2 → Perseus refinement)', value: 'perseus' },
             { text: 'minimap2 (reference alignment)', value: 'minimap2' },
           ],
           selectedQueueJob: null,
@@ -2054,6 +2157,9 @@
           // sample / run overview dialogs
           dialogSampleSummary: false,
           summarySample: null,
+          // TASS results dialog
+          dialogTass: false,
+          tassSample: null,
           dialogRunSummary: false,
           runSummaryScope: null,
           selectedQueueSample: null,
@@ -2077,6 +2183,8 @@
             classifier: 'kraken2',
             fastp: false,
             minimapDatabase: null,
+            tass: false,
+            tassConfig: { sampleType: 'unknown', minReads: 3, minmapq: 5, interval: 60 },
           },
           defaultItem: {
             sample: '',
@@ -2091,6 +2199,8 @@
             classifier: 'kraken2',
             fastp: false,
             minimapDatabase: null,
+            tass: false,
+            tassConfig: { sampleType: 'unknown', minReads: 3, minmapq: 5, interval: 60 },
           },
           selectedSample: null,
           selectedSampleObj: {},
@@ -2196,14 +2306,36 @@
         this.config['confidence'] = { value: 0.0, type: 'number' }
         this.config['minimum-base-quality'] = { value: 0, type: 'number' }
         this.dataSamples = this.samplesheet
-        // Single listener for on-demand job logs (see fetchJobLogs).
-        if (this.socket && !this._jobLogsBound){
-            this._jobLogsBound = true
-            this.socket.on('jobLogs', (e) => { this.jobLogs = e || {} })
-        }
+        this.bindSocket()
     },
  
     methods: {
+        // Single listener for on-demand job logs (see fetchJobLogs). The parent
+        // starts with a placeholder `socket: {}` and swaps in the real client on
+        // connect, so bind whenever a usable socket arrives (and only once each).
+        bindSocket(){
+            const sock = this.socket
+            if (!sock || typeof sock.on !== 'function' || this._jobLogsBound === sock) return
+            this._jobLogsBound = sock
+            sock.on('jobLogs', (e) => { this.jobLogs = e || {} })
+        },
+        openTass(sample){
+            this.tassSample = sample
+            this.dialogTass = true
+        },
+        // badge for a sample's TASS state (row icon next to the classifier)
+        tassIcon(t){
+            t = t || {}
+            const top = (t.top || [])[0]
+            const best = top ? ` Top: ${top.name} ${top.tass != null ? top.tass.toFixed(1) : ''}.` : ''
+            if (t.state === 'running' || t.state === 'queued' || t.state === 'waiting')
+                return { icon: 'mdi-shield-sync-outline', color: 'blue darken-1', tip: `TASS: ${t.state === 'running' ? (t.step || 'scoring') : t.state}…${best} Click for scores.` }
+            if (t.state === 'error') return { icon: 'mdi-shield-alert-outline', color: 'red darken-1', tip: `TASS failed: ${t.error || ''} Click for details.` }
+            if (t.state === 'unavailable') return { icon: 'mdi-shield-off-outline', color: 'orange darken-2', tip: 'TASS: TaxTriage is not set up (Backend dependencies → TASS scoring).' }
+            if (!t.enabled) return { icon: 'mdi-shield-outline', color: 'grey', tip: `TASS is off for this sample (last scores kept).${best}` }
+            if (t.top && t.top.length) return { icon: 'mdi-shield-check', color: 'green darken-2', tip: `TASS: ${t.organisms} group(s)${t.threshold != null ? `, ${t.passing} ≥ ${t.threshold}` : ''}.${best} Click for scores.` }
+            return { icon: 'mdi-shield-outline', color: 'green darken-1', tip: 'TASS on — scores appear once files are aligned.' }
+        },
         updateConfig(type){
             // extract all values from config and send to server as key: value
             let config = {}
@@ -2242,7 +2374,8 @@
                 fastpConfig: item.fastpConfig || null,
                 database: norm(item.database),
                 minimapDatabase: norm(item.minimapDatabase),
-                brackenConfig: item.brackenConfig || null
+                brackenConfig: item.brackenConfig || null,
+                perseusConfig: item.perseusConfig || null
             }
             try { return JSON.stringify(relevant) } catch (e){ return '' }
         },
@@ -2658,6 +2791,10 @@
                 return { icon: 'mdi-sprout-outline', color: 'green darken-2', label: 'Bracken',
                     tip: 'Classified with Bracken (Kraken2 → Bracken abundance re-estimation)' }
             }
+            if (c === 'perseus'){
+                return { icon: 'mdi-shield-check-outline', color: 'orange darken-2', label: 'Perseus',
+                    tip: 'Classified with Kraken2, refined by Perseus (low-confidence calls backed off or dropped)' }
+            }
             return { icon: 'mdi-jellyfish-outline', color: 'blue darken-1', label: 'Kraken2',
                 tip: 'Classified with Kraken2' }
         },
@@ -2857,7 +2994,7 @@
         // Request one job's log tail from the server. Replaces the old behaviour
         // where every job's full log rode along inside every status frame.
         fetchJobLogs(p){
-            if (!this.socket || !p) return
+            if (!this.socketReady || !p) return
             const run = p.run !== undefined && p.run !== null ? p.run : this.selectedRun
             const sample = p.sample || p.samplename
             if (!sample || p.index === undefined || p.index === null) return
@@ -2987,7 +3124,7 @@
         // just flip `dialog` on, leaving the previously-edited sample's values and
         // editedIndex behind, which also confused the coord/needs-rerun tracking).
         openAddDialog(){
-            this.editedItem = Object.assign({}, this.defaultItem)
+            this.editedItem = Object.assign({}, this.defaultItem, { tassConfig: { ...this.defaultItem.tassConfig } })
             this.editedIndex = -1
             this._coordOriginal = { lat: null, lon: null }
             this._editSignatureOriginal = null
@@ -3018,6 +3155,9 @@
             if (!this.editedItem.classifier) this.$set(this.editedItem, 'classifier', 'kraken2')
             this.$set(this.editedItem, 'fastp', this.editedItem.fastp === true || this.editedItem.fastp === 'true')
             if (this.editedItem.minimapDatabase === undefined) this.$set(this.editedItem, 'minimapDatabase', null)
+            // TASS: a boolean + its own copy of the config (never share defaultItem's object)
+            this.$set(this.editedItem, 'tass', this.editedItem.tass === true || this.editedItem.tass === 'true')
+            this.$set(this.editedItem, 'tassConfig', { ...this.defaultItem.tassConfig, ...(this.editedItem.tassConfig || {}) })
             // Prefill lat/long from the sample's metadata (the Map's source of truth)
             // so editing shows existing coordinates instead of a blank field — and a
             // save doesn't silently wipe them.
@@ -3053,7 +3193,7 @@
         closeDelete () {
             this.dialogDelete = false
             this.$nextTick(() => {
-            this.editedItem = Object.assign({}, this.defaultItem)
+            this.editedItem = Object.assign({}, this.defaultItem, { tassConfig: { ...this.defaultItem.tassConfig } })
             
             this.editedIndex = -1
             })
@@ -3083,6 +3223,9 @@
             }
             // watch on ⇒ keep watching the directory for new reads in real time
             this.$set(this.editedItem, 'watch', this.editedItem.watch !== false)
+            // TASS scoring needs minimap2's BAMs; keep the config but switch it off otherwise
+            if (this.editedItem.classifier !== 'minimap2' && this.editedItem.tass) this.$set(this.editedItem, 'tass', false)
+            if (this.editedItem.tassConfig) this.$set(this.editedItem, 'tassConfig', { ...this.editedItem.tassConfig })
             // this.editedItem.searchPatternBC = this.searchPatternBC
             // remove file:// from the front of the path_1 or path_2
             if (this.editedItem.path_1 && this.editedItem.path_1.startsWith('file://')){
@@ -3186,6 +3329,11 @@ code {
 .mtx-st-stopwatch { margin-left: 2px; }
 .mtx-st-stale-ico { cursor: pointer; margin-left: 4px; }
 .mtx-st-clf { margin-left: 4px; }
+.mtx-st-tass { margin-left: 3px; cursor: pointer; }
+.mtx-tass-opt { padding: 10px 12px; }
+.mtx-tass-ready { display: flex; align-items: center; font-size: 11.5px; margin-top: 8px; padding: 4px 8px; border-radius: 6px; }
+.mtx-tass-ready--ok { background: #f0fdf4; color: #166534; }
+.mtx-tass-ready--no { background: #fffbeb; color: #92400e; }
 
 /* ===== auto-detect R2 inline message ===== */
 .mtx-autodetect-msg {

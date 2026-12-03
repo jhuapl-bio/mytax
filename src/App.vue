@@ -275,6 +275,13 @@
               </div>
               <ToolsPanel :status="toolsStatus" :online="isOnline" @send="sendMessage" />
             </div>
+            <!-- TASS scoring: where TaxTriage comes from + its Python side -->
+            <div class="mtx-tools-sec" ref="tassSection">
+              <div class="mtx-tools-head mt-4">
+                <v-icon small class="mr-1">mdi-shield-check-outline</v-icon>TASS scoring (TaxTriage)
+              </div>
+              <TaxtriagePanel :status="taxtriageStatus" :online="isOnline" @send="sendMessage" />
+            </div>
             <div class="mtx-tools-head mt-4">
               <v-icon small class="mr-1">mdi-package-variant-closed</v-icon>Classification tools
             </div>
@@ -553,6 +560,7 @@
         :autodetectR2Result="autodetectR2Result"
         :pairWatches="pairWatches"
         :tools="toolsStatus"
+        :taxtriage="taxtriageStatus"
         :preprocess="preprocess"
         @openTools="openTools"
         @stopPairWatch="stopPairWatch"
@@ -900,6 +908,7 @@ import taxaStore, { sortRankCodes as sortRanks } from "@/store/taxa"
 import FrameClient from "@/services/frames"
 import DatabaseCard from "@/components/DatabaseCard"
 import ToolsPanel from "@/components/ToolsPanel"
+import TaxtriagePanel from "@/components/TaxtriagePanel"
 import { dbStatus, dbOnDisk } from "@/utils/databases"
 // NOTE: lodash's cloneDeep used to be used here to copy parsed report rows.
 // Those copies were the bulk of this tab's memory footprint and are gone; the
@@ -967,6 +976,7 @@ export default {
       RunStatusWheel,
       DatabaseCard,
       ToolsPanel,
+      TaxtriagePanel,
     },
     beforeDestroy(){ 
       if (this._tickTimer){ clearTimeout(this._tickTimer); this._tickTimer = null }
@@ -1033,7 +1043,7 @@ export default {
       groupedDatabases() {
         const groups = [
           {
-            label: 'Kraken2 / Bracken',
+            label: 'Kraken2 / Bracken / Perseus',
             match: (d) => !d.type || d.type === 'kraken2'
           },
           {
@@ -1407,6 +1417,8 @@ export default {
             displayTick: 0,
             // dorado / guppy / GPU status from the server (see server/tools.mjs)
             toolsStatus: {},
+            // TaxTriage checkout + Python status for TASS scoring (taxtriage.mjs)
+            taxtriageStatus: {},
             // live basecall/demux pipelines for the selected run (preprocess.mjs)
             preprocess: [],
             // Left-panel sections open/closed (remembered per browser).
@@ -1955,7 +1967,7 @@ export default {
           if (!db) return ''
           if (db.type === 'minimap2') return 'minimap2'
           if (db.type === 'taxdump') return 'support resource'
-          return 'kraken2 / bracken'
+          return 'kraken2 / bracken / perseus'
         },
         // Ask the server to reveal the database folder in the OS file browser.
         // Sending the key (not a client-built path) lets the server resolve
@@ -1986,16 +1998,18 @@ export default {
           this.requestHealth()
         },
         // Open the dependencies dialog scrolled to basecalling tools / device.
-        openTools() {
+        openTools(section) {
           this.openHealth()
           this.sendMessage({ type: 'getTools' })
+          if (section === 'tass') this.sendMessage({ type: 'getTaxtriage', refresh: true })
           this.$nextTick(() => setTimeout(() => {
-            const el = this.$refs.toolsSection
+            const el = section === 'tass' ? this.$refs.tassSection : this.$refs.toolsSection
             if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start' })
           }, 150))
         },
         requestHealth() {
           this.sendMessage({ type: 'getHealth' })
+          this.sendMessage({ type: 'getTaxtriage' })
         },
         installTool(key) {
           if (!this.isOnline || this.installing) return
@@ -2146,6 +2160,9 @@ export default {
             const kits = e.kits || (this.toolsStatus && this.toolsStatus.kits) || []
             this.toolsStatus = { ...e, kits }
           })
+          this.socket.on('taxtriageStatus', (e) => {
+            if (e) this.taxtriageStatus = e
+          })
           this.socket.on('health', (e) => {
             if (!e) return
             $this.health = e
@@ -2170,6 +2187,7 @@ export default {
             }
             // terminal state
             if ($this.installing === e.key) $this.installing = null
+            if (e.key === 'tass-python') $this.sendMessage({ type: 'getTaxtriage', refresh: true })
             const dep = ($this.health.dependencies || []).find(d => d.key === e.key) || { label: e.key }
             if (e.ok) {
               $this.$swal({ icon: 'success', title: `${dep.label} installed`, text: 'The tool is now available to the backend.', timer: 3000, showConfirmButton: false })

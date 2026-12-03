@@ -1,0 +1,3 @@
+{
+  "ignore": ["venvs/**", "**/*.perseus_tmp/**"]
+}

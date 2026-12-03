@@ -1,0 +1,4 @@
+[submodule "external/taxtriage"]
+	path = external/taxtriage
+	url = https://github.com/jhuapl-bio/taxtriage
+	branch = main
