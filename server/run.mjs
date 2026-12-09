@@ -476,7 +476,7 @@ export  class Run {
         if (initialScan){
             try { await this.scanReadPairs(info, { skipUnpaired: false, warn: false }) }
             catch (err){ logger.error(`${err} initial rescan of paired dir ${dir}`) }
-            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet })
+            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet, run: this.run })
         }
         // Already watching this directory? Nothing more to do.
         if (this.pairWatchers[dir]) return
@@ -497,7 +497,7 @@ export  class Run {
                         const n = await $this.scanReadPairs(info, { skipUnpaired: true, warn: false })
                         if (n > 0){
                             logger.info(`Auto-added/updated ${n} read-pair sample(s) from ${dir}`)
-                            broadcastToAllActiveConnections('samplesheet', { samplesheet: $this.samplesheet })
+                            broadcastToAllActiveConnections('samplesheet', { samplesheet: $this.samplesheet, run: $this.run })
                         }
                     } catch (err){
                         logger.error(`${err} error auto-adding read pairs from ${dir}`)
@@ -636,7 +636,7 @@ export  class Run {
         clearTimeout(this._ppSaveTimer)
         this._ppSaveTimer = setTimeout(async () => {
             try { await this.saveRunInformation() } catch (e) { logger.error(e) }
-            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet })
+            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet, run: this.run })
         }, 800)
     }
     preprocessSummary(){
@@ -670,17 +670,17 @@ export  class Run {
         if (info.preprocess && info.preprocess.mode && info.preprocess.mode !== 'none'){
             logger.info(`Setting up ${info.preprocess.mode} for ${info.sample} (${info.preprocess.tool || 'dorado'})`)
             await this.startPreprocess(info)
-            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet })
+            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet, run: this.run })
             return
         }
         if (info.pairReads){
             logger.info("Scanning directory for R1/R2 read pairs........................")
             await this.checkReadPairs(info)
-            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet })
+            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet, run: this.run })
         } else if (info.searchPatternBC){
             logger.info("Checking subdirectories........................")
             await this.checkSubdirs(info)
-            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet })
+            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet, run: this.run })
         } else {
             let s = this.samples[sample]
             if (s){
@@ -699,7 +699,7 @@ export  class Run {
                 await this.addSample(info)
                 // Emit updated samplesheet to frontend
             } 
-            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet })
+            broadcastToAllActiveConnections('samplesheet', { samplesheet: this.samplesheet, run: this.run })
         }
     }
     

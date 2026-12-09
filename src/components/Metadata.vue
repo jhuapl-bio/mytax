@@ -24,7 +24,12 @@
         <button class="mtx-mbtn" @click="applyRun" v-tip="'Apply these coordinates to every sample in the run — they all appear on the Map tab'">
           Apply to whole run
         </button>
+        <button v-if="swappedSamples.length" class="mtx-mbtn warn" @click="swapAll"
+          v-tip="swappedSamples.length + ' sample(s) have latitude outside ±90 — swap latitude/longitude on all of them and save'">
+          Swap lat/lon on {{ swappedSamples.length }} sample{{ swappedSamples.length === 1 ? '' : 's' }}
+        </button>
       </div>
+      <div class="mtx-run-meta-err" v-if="runError">{{ runError }}</div>
     </div>
 
     <div class="mtx-meta-grid" v-if="cards.length">
@@ -65,7 +70,9 @@
         <div class="mtx-meta-coords">
           <span class="mtx-meta-label">
             Coordinates
-            <span v-if="hasCoords(c.sample)" class="mtx-coord-ok" v-tip="'Coordinates set — this sample appears on the Map tab'">● on map</span>
+            <span v-if="coordState(c.sample) === 'ok'" class="mtx-coord-ok" v-tip="'Coordinates set — this sample appears on the Map tab'">● on map</span>
+            <span v-else-if="coordState(c.sample) === 'swapped'" class="mtx-coord-bad" v-tip="'Latitude must be between -90 and 90. These values look swapped — click Swap to fix.'">⚠ lat/lon swapped?</span>
+            <span v-else-if="coordState(c.sample) === 'invalid'" class="mtx-coord-bad" v-tip="'Latitude must be between -90 and 90 and longitude between -180 and 180 — this sample is not placed on the Map'">⚠ out of range</span>
             <span v-else class="mtx-coord-missing" v-tip="'No coordinates yet — add lat/long to place this sample on the Map tab'">○ not on map</span>
           </span>
           <div class="mtx-coord-form">
@@ -76,6 +83,7 @@
               @input="buf(c.sample, 'lon', $event.target.value)"
               type="number" step="any" placeholder="lon" v-tip="'Longitude for ' + c.sample" />
             <button class="mtx-mbtn sm" @click="saveSample(c.sample)" v-tip="'Save coordinates for this sample'">Save</button>
+            <button v-if="coordState(c.sample) === 'swapped'" class="mtx-mbtn sm warn" @click="swapSample(c.sample)" v-tip="'Swap latitude and longitude for this sample and save'">Swap</button>
           </div>
         </div>
       </article>
@@ -153,9 +161,12 @@ export default {
   filters: { n(v) { return (+v || 0).toLocaleString() } },
   data() { return { // Metadata cards only summarise the dominant taxa.
     taxaLimit: 500,
-    color: d3.scaleOrdinal(PAL), runLat: null, runLon: null, edit: {} } },
+    color: d3.scaleOrdinal(PAL), runLat: null, runLon: null, runError: '', edit: {} } },
   beforeDestroy() { hideTip() },
   computed: {
+    swappedSamples() {
+      return Object.keys(this.sampleData || {}).filter((s) => this.coordState(s) === 'swapped')
+    },
     cards() {
       return Object.entries(this.sampleData || {}).map(([sample, list]) => {
         const rows = list || []
@@ -213,8 +224,27 @@ export default {
       return `${c.topName}${c.topCommon ? ' (' + c.topCommon + ')' : ''} — most abundant species in ${c.sample}`
     },
     hasCoords(sample) {
+      return this.coordState(sample) === 'ok'
+    },
+    // 'ok' | 'missing' | 'invalid' | 'swapped' — mirrors the range check the
+    // Map applies, so the "on map" badge never claims a sample the Map drops.
+    coordState(sample) {
       const m = this.sampleMeta[sample]
-      return !!(m && m.lat != null && m.lat !== '' && m.lon != null && m.lon !== '')
+      if (!m || m.lat == null || m.lat === '' || m.lon == null || m.lon === '') return 'missing'
+      const lat = Number(m.lat)
+      const lon = Number(m.lon)
+      if (!isFinite(lat) || !isFinite(lon)) return 'invalid'
+      if (lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) return 'ok'
+      if (lon >= -90 && lon <= 90 && lat >= -180 && lat <= 180) return 'swapped'
+      return 'invalid'
+    },
+    swapSample(sample) {
+      const m = this.sampleMeta[sample] || {}
+      this.$delete(this.edit, sample)
+      this.$emit('updateMeta', { sample, lat: Number(m.lon), lon: Number(m.lat) })
+    },
+    swapAll() {
+      this.swappedSamples.slice().forEach((s) => this.swapSample(s))
     },
     coordVal(sample, key) {
       if (this.edit[sample] && this.edit[sample][key] != null) return this.edit[sample][key]
@@ -237,7 +267,16 @@ export default {
       })
     },
     applyRun() {
+      this.runError = ''
       if (this.runLat === null || this.runLat === '' || this.runLon === null || this.runLon === '') return
+      const lat = parseFloat(this.runLat)
+      const lon = parseFloat(this.runLon)
+      if (!(lat >= -90 && lat <= 90) || !(lon >= -180 && lon <= 180)) {
+        this.runError = (lon >= -90 && lon <= 90 && lat >= -180 && lat <= 180)
+          ? `Latitude must be between -90 and 90 — did you mean latitude ${lon}, longitude ${lat}?`
+          : 'Latitude must be between -90 and 90 and longitude between -180 and 180.'
+        return
+      }
       this.$emit('updateRunMeta', {
         lat: parseFloat(this.runLat),
         lon: parseFloat(this.runLon)
@@ -287,6 +326,9 @@ export default {
 /* per-sample coordinate editor */
 .mtx-meta-coords { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #e2e8f0; }
 .mtx-coord-ok { color: #2a9d8f; font-size: 10px; margin-left: 6px; cursor: default; }
+.mtx-coord-bad { color: #c0392b; font-size: 10px; margin-left: 6px; cursor: default; }
+.mtx-run-meta-err { color: #c0392b; font-size: 12px; margin-top: 8px; }
+.mtx-mbtn.warn { background: #b45309; }
 .mtx-coord-missing { color: #c2876b; font-size: 10px; margin-left: 6px; cursor: default; }
 .mtx-coord-form { display: flex; gap: 8px; margin-top: 6px; }
 .mtx-coord-form input { border: 1px solid #e2e8f0; border-radius: 9px; padding: 6px 10px; font-size: 13px; width: 90px; }

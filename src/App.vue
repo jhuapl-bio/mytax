@@ -2377,6 +2377,9 @@ export default {
                 // from the sheet editor. Register those rows immediately instead
                 // of waiting for the sample's first job or report to arrive.
                 $this.adoptSamplesheet(e.samplesheet)
+                // Samplesheet broadcasts go to every connection, so only take
+                // coordinates from the sheet of the run being viewed.
+                if (e && e.run && e.run === $this.selectedRun) $this.adoptSheetMeta(e.samplesheet)
               })
              
               // Run bootstrap. This carries ONLY the structural half of a run:
@@ -2393,6 +2396,7 @@ export default {
                 // Samples declared in the sheet but not yet classified still get
                 // a row, so a freshly created run shows its barcodes right away.
                 $this.adoptSamplesheet(e.samplesheet)
+                $this.adoptSheetMeta(e.samplesheet)
                 const list = Array.isArray(e.samples) ? e.samples : []
                 for (const entry of list){
                   const sample = entry && entry.samplename
@@ -3028,6 +3032,38 @@ export default {
             added = true
           }
           if (added) this.publishView()
+        },
+
+        // Seed sampleMeta (the Map's source of truth) from lat/lon stored on the
+        // run's samplesheet entries. setSampleMeta persists coordinates to the
+        // server, but sampleMeta itself was only ever read back from
+        // localStorage -- which is per-origin and per-browser -- so opening the
+        // app from another address/port, another machine, or after clearing
+        // storage left the Map empty even though the run still had coordinates.
+        // Only finite values are adopted (new sheet rows default lat/lon to
+        // null and must not wipe locally-entered coordinates), and nothing is
+        // sent back to the server, so this cannot loop with updateEntry.
+        adoptSheetMeta(sheet){
+          if (!Array.isArray(sheet)) return
+          const num = (v) => {
+            if (v === null || v === undefined || v === '') return null
+            const n = Number(v)
+            return isFinite(n) ? n : null
+          }
+          let changed = false
+          for (const entry of sheet){
+            const name = entry && (entry.sample || entry.samplename)
+            if (!name) continue
+            const lat = num(entry.lat)
+            const lon = num(entry.lon != null ? entry.lon : (entry.lng != null ? entry.lng : entry.long))
+            if (lat === null || lon === null) continue
+            if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue
+            const cur = this.sampleMeta[name] || {}
+            if (num(cur.lat) === lat && num(cur.lon) === lon) continue
+            this.$set(this.sampleMeta, name, { ...cur, lat, lon })
+            changed = true
+          }
+          if (changed) this.saveMeta()
         },
 
         // Debounced so a burst of frames triggers one check, not one per frame.

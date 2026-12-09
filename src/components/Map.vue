@@ -8,6 +8,9 @@
       <h3>Sample Map</h3>
       <span class="mtx-map-sub">
         {{ placed.length }} of {{ totalSamples }} samples placed
+        <span v-if="unplacedInvalid" class="mtx-map-bad">
+          · {{ unplacedInvalid }} with out-of-range coordinates
+        </span>
       </span>
     </div>
 
@@ -17,9 +20,16 @@
 
         <div v-if="!placed.length" class="mtx-map-overlay">
           <div class="mtx-map-overlay-art">⌖</div>
+          <template v-if="unplacedInvalid">
+            <p><strong>{{ unplacedInvalid }} sample{{ unplacedInvalid === 1 ? ' has' : 's have' }} coordinates out of range.</strong></p>
+            <p>Latitude must be between -90 and 90 and longitude between -180 and 180.
+              They may be swapped — fix them on the <em>Metadata</em> tab (use “Swap lat/lon”).</p>
+          </template>
+          <template v-else>
           <p><strong>No coordinates yet.</strong></p>
           <p>Add latitude / longitude on the <em>Metadata</em> tab — per sample, or
             “Apply to whole run” — and your samples will appear here.</p>
+          </template>
         </div>
       </div>
 
@@ -151,6 +161,19 @@ export default {
   },
   computed: {
     totalSamples() { return Object.keys(this.sampleData || {}).length },
+    // Samples that HAVE coordinates but fail the range check below, so the
+    // empty state can say why instead of claiming there are none.
+    unplacedInvalid() {
+      let n = 0
+      Object.keys(this.sampleData || {}).forEach((s) => {
+        const m = this.sampleMeta[s]
+        if (!m || m.lat == null || m.lat === '' || m.lon == null || m.lon === '') return
+        const lat = Number(m.lat)
+        const lon = Number(m.lon)
+        if (!isFinite(lat) || !isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) n++
+      })
+      return n
+    },
     placed() {
       const out = []
       let maxReads = 1
@@ -740,4 +763,5 @@ export default {
   margin-top: 5px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.12);
   color: #7d93a8; font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
 }
+.mtx-map-bad { color: #c0392b; }
 </style>
