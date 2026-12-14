@@ -30,6 +30,9 @@ import gzip
 import json
 import os
 import re
+import shutil
+import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -80,6 +83,44 @@ def _strip_version(acc):
     return acc.split(".", 1)[0]
 
 
+def _ssl_context():
+    """Verified TLS context that also works with python.org macOS builds, which
+    ship without CA roots (-> CERTIFICATE_VERIFY_FAILED). Prefer $SSL_CERT_FILE,
+    then certifi's bundle, then the platform default."""
+    cafile = os.environ.get("SSL_CERT_FILE")
+    if not (cafile and os.path.isfile(cafile)):
+        try:
+            import certifi  # type: ignore
+            cafile = certifi.where()
+        except ImportError:
+            cafile = None
+    try:
+        return ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+    except (OSError, ssl.SSLError):
+        return ssl.create_default_context()
+
+
+def _post_json(url, data, timeout):
+    """POST form data, return parsed JSON. Falls back to the system `curl`
+    (which uses the OS trust store / keychain) when Python's TLS can't verify."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data),
+                                    timeout=timeout, context=_ssl_context()) as r:
+            return json.load(r)
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", e)
+        if not isinstance(reason, ssl.SSLError) or not shutil.which("curl"):
+            raise
+        log(f"python TLS failed ({reason.__class__.__name__}); retrying via system curl")
+        proc = subprocess.run(
+            ["curl", "-sS", "--fail", "--max-time", str(int(timeout)), "--data-binary", "@-", url],
+            input=data, capture_output=True, timeout=timeout + 5,
+        )
+        if proc.returncode != 0:
+            raise urllib.error.URLError(f"curl exit {proc.returncode}: {proc.stderr.decode(errors='replace').strip()}")
+        return json.loads(proc.stdout.decode())
+
+
 # --- E-utilities ------------------------------------------------------------
 def resolve_eutils(accessions, timeout=20):
     """{accession(.version) -> taxid} via esummary. Stops on network failure
@@ -106,8 +147,7 @@ def resolve_eutils(accessions, timeout=20):
         res = None
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(urllib.request.Request(EUTILS, data=data), timeout=timeout) as r:
-                    res = json.load(r).get("result", {})
+                res = _post_json(EUTILS, data, timeout).get("result", {})
                 break
             except urllib.error.HTTPError as e:
                 if e.code in (429, 500, 502, 503) and attempt < 2:
@@ -115,7 +155,7 @@ def resolve_eutils(accessions, timeout=20):
                     continue
                 log(f"NCBI HTTP {e.code} on batch {i // BATCH + 1}/{nb}; stopping lookups")
                 return out
-            except (urllib.error.URLError, OSError, ValueError) as e:
+            except (urllib.error.URLError, OSError, ValueError, subprocess.SubprocessError) as e:
                 if attempt < 2:
                     time.sleep(1.5 * (attempt + 1))
                     continue
@@ -170,8 +210,74 @@ def resolve_a2t(accessions, a2t_path):
     return out
 
 
+# --- other local seqid2taxid maps (offline) ----------------------------------
+def local_map_candidates(search_dirs, skip=()):
+    """seqid2taxid.map files in the given dirs and their immediate subdirs --
+    e.g. a Kraken2 DB (k2_viral_*/seqid2taxid.map) sitting next to a minimap2
+    reference covers every RefSeq viral accession."""
+    skip = {os.path.realpath(p) for p in skip if p}
+    found = []
+    for d in search_dirs or ():
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in entries:
+            full = os.path.join(d, name)
+            cands = []
+            if os.path.isfile(full) and name.endswith("seqid2taxid.map"):
+                cands.append(full)
+            elif os.path.isdir(full):
+                sub = os.path.join(full, "seqid2taxid.map")
+                if os.path.isfile(sub):
+                    cands.append(sub)
+            for c in cands:
+                rc = os.path.realpath(c)
+                if rc not in skip and rc not in found:
+                    found.append(rc)
+    return found
+
+
+def resolve_local_maps(accessions, map_paths):
+    """Match accessions against other seqid2taxid maps; keys may be plain
+    accessions or Kraken2-style `kraken:taxid|N|ACC`."""
+    want = set(accessions)
+    want_base = {_strip_version(a): a for a in want}
+    out = {}
+    for path in map_paths:
+        if len(out) >= len(want):
+            break
+        n0 = len(out)
+        try:
+            with open(path) as fh:
+                for line in fh:
+                    f = line.split()
+                    if len(f) < 2 or f[0].startswith("#"):
+                        continue
+                    acc = accession_of(f[0]) or f[0]
+                    tid = f[1].strip()
+                    if not tid.isdigit():
+                        continue
+                    if acc in want:
+                        out[acc] = tid
+                    elif _strip_version(acc) in want_base:
+                        out.setdefault(want_base[_strip_version(acc)], tid)
+                    else:
+                        continue
+                    if len(out) >= len(want):
+                        break
+        except OSError as e:
+            log(f"could not read {path}: {e}")
+            continue
+        if len(out) > n0:
+            log(f"local map {path}: resolved {len(out) - n0}")
+    return out
+
+
 # --- main entry used by the converter ----------------------------------------
-def resolve_seqids(seqids, a2t_path=None, remote=True):
+def resolve_seqids(seqids, a2t_path=None, remote=True, search_dirs=None, skip_maps=()):
     """{seqid -> taxid} for as many of `seqids` as possible."""
     result, need_acc = {}, {}
     for sid in seqids:
@@ -185,8 +291,13 @@ def resolve_seqids(seqids, a2t_path=None, remote=True):
     embedded = len(result)
     got = {}
     a2t_path = a2t_path or os.environ.get("MYTAX_ACCESSION2TAXID")
-    if need_acc and a2t_path:
-        got.update(resolve_a2t(need_acc.keys(), a2t_path))
+    if need_acc and search_dirs:
+        maps = local_map_candidates(search_dirs, skip_maps)
+        if maps:
+            got.update(resolve_local_maps(need_acc.keys(), maps))
+    missing_local = [a for a in need_acc if a not in got]
+    if missing_local and a2t_path:
+        got.update(resolve_a2t(missing_local, a2t_path))
     missing = [a for a in need_acc if a not in got]
     if missing and remote:
         got.update(resolve_eutils(missing))

@@ -1491,7 +1491,11 @@ export default {
           console.error(err)
         }
       },
+      tab(){
+        if (this.selectedRun) this.saveLastView()
+      },
       selectedRun(val){
+        if (val) this.saveLastView()
         if (val){
           // Drop the previous run entirely on both sides of the wire. The frame
           // client clears the columnar store and forgets its delta cursors; the
@@ -1576,6 +1580,22 @@ export default {
 
     },
     methods: {
+      // Last-opened run/tab, remembered per server (host:port) so a refresh
+      // reopens it. Browser-local only; nothing is sent to the server.
+      lastViewKey(){
+        return `mtx_lastView_${this.serverHost || 'localhost'}:${this.serverPort || ''}`
+      },
+      loadLastView(){
+        try {
+          const raw = localStorage.getItem(this.lastViewKey())
+          return raw ? JSON.parse(raw) : null
+        } catch (e) { return null }
+      },
+      saveLastView(){
+        try {
+          localStorage.setItem(this.lastViewKey(), JSON.stringify({ run: this.selectedRun, tab: this.tab, at: Date.now() }))
+        } catch (e) { /* storage unavailable (private mode) */ }
+      },
       onRunAdded(runName) {
         // Store the new run name so the next "runs" socket event auto-selects it.
         this.pendingRunSelect = runName
@@ -2304,7 +2324,13 @@ export default {
                   $this.selectedRun = $this.pendingRunSelect
                   $this.pendingRunSelect = null
                 } else if (!this.selectedRun){
-                  this.selectedRun = e[0]
+                  // After a page refresh, go back to the run (and tab) that was
+                  // open last on this server, if it still exists.
+                  const last = $this.loadLastView()
+                  const restore = last && last.run && e.indexOf(last.run) > -1
+                  if (restore && !$this._lastViewRestored && Number.isInteger(last.tab)) $this.tab = last.tab
+                  $this._lastViewRestored = true
+                  this.selectedRun = restore ? last.run : e[0]
                 } else if (e.indexOf(this.selectedRun) < 0 && e.length > 0){
                   this.selectedRun = e[0]
                 } else if (e.length == 0){

@@ -158,7 +158,13 @@ def link_missing_accessions(counts, taxmap, args):
     if not missing:
         return taxmap
     log(f"{len(missing)} hit reference(s) have no taxid yet -> linking accessions to taxonomy")
-    found = resolve_seqids(missing, a2t_path=args.accession2taxid, remote=not args.no_remote)
+    search_dirs = []
+    if args.ref:
+        search_dirs.append(os.path.dirname(os.path.abspath(args.ref)))
+    search_dirs.append(os.path.expanduser("~/.config/mytax2/databases"))
+    own_maps = candidate_map_paths(args.ref, args.map) + [user_cache_map(args.ref)]
+    found = resolve_seqids(missing, a2t_path=args.accession2taxid, remote=not args.no_remote,
+                           search_dirs=dedupe(search_dirs), skip_maps=own_maps)
     if found:
         taxmap = dict(taxmap)
         taxmap.update(found)
@@ -383,13 +389,15 @@ def write_tree_report(report, counts, taxmap, lineage, total):
     taxon = defaultdict(int)
     info = {}                       # taxid -> (rankcode, name)
     children = defaultdict(set)
-    unknown = 0
+    unknown = 0  # kept for the return value; unresolved refs are now placed under root
     for ref_id, cnt in counts.items():
         tid = str(taxmap.get(ref_id, "")) if taxmap else ""
         chain = lineage.get(tid) if tid else None
         if not chain:
-            unknown += cnt
-            continue
+            # No taxid/lineage: keep the reads classified (they DID align) as a
+            # synthetic species directly under root, matching the flat report.
+            stid = tid or str(synthetic_taxid(ref_id))
+            chain = [["1", "R", "root"], [stid, "S", ref_id]]
         for i, (t, rc, nm) in enumerate(chain):
             clade[t] += cnt
             info[t] = (rc, nm)
