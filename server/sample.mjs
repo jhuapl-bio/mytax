@@ -421,10 +421,30 @@ export  class Sample {
             return d 
         })
     }
-    async rerun(index){
-        logger.info(`${index ? index : ''} Rerunning sample`)
+    // opts.classify === false: don't re-classify (minimap2: keep the BAMs);
+    // opts.tass === false: re-classify but don't re-score TASS afterwards.
+    // Both default to true (re-run everything, the old behaviour).
+    async rerun(index, opts = {}){
+        const classify = opts.classify !== false
+        const tass = opts.tass !== false
+        logger.info(`${index ? index : ''} Rerunning sample (classify=${classify}, tass=${tass})`)
+        const tassOn = !!(this.tassScorer && this.tassScorer.enabled())
+        if (!classify){
+            if (tass && tassOn){
+                logger.info(`Re-scoring TASS only for ${this.sample} (existing alignments kept)`)
+                this.tassScorer.request({ force: true, now: true })
+                broadcastToAllActiveConnections("message", { message: `Re-scoring TASS for ${this.sample}` })
+            } else {
+                logger.info(`Rerun of ${this.sample}: nothing selected, skipping`)
+            }
+            return
+        }
+        // Mark the re-queued jobs so their completion doesn't trigger a TASS pass.
+        const skipTass = !tass && tassOn
+        if (skipTass && this.tassScorer) this.tassScorer.cancel({ quiet: true })
         if (this.queueRecords.length > index && index >= 0){
             let job = this.queueRecords[index]
+            job.skipTass = skipTass
             job.status.cancelled = false
             job.gpu = this.gpu
             job.overwrite = true 
@@ -437,6 +457,7 @@ export  class Sample {
             // rerun all jobs and add to queue. Make sure to flush the queue for current sample first
             logger.info(`Rerunning all ${this.queueRecords.length} job(s) for ${this.sample}`)
             this.queueRecords.map((d)=>{
+                d.skipTass = skipTass
                 d.gpu = this.gpu
                 d.overwrite = true 
                 d.status.cancelled = false
@@ -585,7 +606,10 @@ export  class Sample {
         classifier.onReportReady = (fresh) => {
             // A finished (or already-finished) minimap2 BAM: let the sample's
             // TASS scorer know. It decides whether/when to re-score.
-            try { this.tassScorer.notify(fresh) } catch (err) { logger.error(`${err} notifying TASS scorer for ${this.sample}`) }
+            // A rerun with "skip TASS" doesn't re-score; the flag is one-shot so
+            // later real-time files score as usual.
+            if (fresh && classifier.skipTass) { classifier.skipTass = false }
+            else try { this.tassScorer.notify(fresh) } catch (err) { logger.error(`${err} notifying TASS scorer for ${this.sample}`) }
             if (fresh === false) return this.publishFullReport(this.fullreport)
             return this.combiner.request(classifier.reportPath, { rebuild: !!classifier.overwrite })
         }

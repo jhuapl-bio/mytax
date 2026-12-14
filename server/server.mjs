@@ -1300,7 +1300,7 @@ export  class Orchestrator {
             broadcastToAllActiveConnections( "error",  {message: err})
         }
     }
-    async rerun(index, sample, run){
+    async rerun(index, sample, run, opts = {}){
         try{
             // check if run exist with run and if run.sample exists
             // if so, then rerun the job
@@ -1311,7 +1311,7 @@ export  class Orchestrator {
             })
             if (index_run != -1){
                 let r = this.runs[index_run]
-                r.rerun(index, sample)
+                r.rerun(index, sample, opts)
             }
             
            

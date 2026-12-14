@@ -411,6 +411,12 @@ export  class Run {
         // under it (ids scoped as group__prefix) so two directories with the same
         // file names don't collide. Blank name => flat samples named by prefix.
         const group = (info.sample && String(info.sample).trim()) ? String(info.sample).trim() : null
+        // Background rescans (live watcher, restart restore: warn=false) run with
+        // the group TEMPLATE saved when the directory was first added. For pairs
+        // that already exist they must only refresh paths -- otherwise a sample
+        // re-configured via its gear (e.g. kraken2 -> minimap2 + TASS) silently
+        // reverts to the template on every restart/new file.
+        const preserve = !warn
         let changed = 0
         for (const pair of pairs){
             if (!pair.r2Found && skipUnpaired) continue   // wait for the mate to land
@@ -431,13 +437,18 @@ export  class Run {
             if (index > -1){
                 const existing = $this.samplesheet[index]
                 const pathsChanged = existing.path_1 !== newinfo.path_1 || existing.path_2 !== newinfo.path_2
-                $this.samplesheet[index] = newinfo
+                const entry = preserve
+                    ? { ...existing, path_1: newinfo.path_1, path_2: newinfo.path_2, format: 'file',
+                        pairDir: newinfo.pairDir, ...(group ? { group, label } : {}) }
+                    : newinfo
+                $this.samplesheet[index] = entry
                 // If the mate (R2) newly appeared, update the live Sample so it
                 // re-initializes and re-runs as a proper paired-end classify.
                 if ($this.samples[sample]){
-                    $this.applyTassSettings($this.samples[sample], newinfo)
+                    if (!preserve) $this.applyTassSettings($this.samples[sample], newinfo)
                     if (pathsChanged){
-                        try { await $this.samples[sample].update(newinfo); changed++ }
+                        const upd = preserve ? { path_1: entry.path_1, path_2: entry.path_2 } : newinfo
+                        try { await $this.samples[sample].update(upd); changed++ }
                         catch(err){ logger.error(`${sample} could not update paths ${err}`) }
                     }
                     try { $this.sendSampleData(sample) } catch(err){ logger.error(`${sample} could not send data ${err}`) }
@@ -703,21 +714,21 @@ export  class Run {
         }
     }
     
-    async rerun(index, sample){
+    async rerun(index, sample, opts = {}){
         try{
             
             if (sample){
                 let s = this.samples[sample]
                 
                 if (s){
-                    await s.rerun(index)
+                    await s.rerun(index, opts)
                 } else {
                     logger.error(`Sample ${sample} does not exist in the run`)
                 }
             } else {
                 for (let sample in this.samples){
                     let s = this.samples[sample]
-                    await s.rerun()
+                    await s.rerun(undefined, opts)
                 }
             }
         } catch (err){

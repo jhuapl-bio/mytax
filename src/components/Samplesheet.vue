@@ -221,7 +221,7 @@
                                         <td class="mtx-st-name">
                                             <div class="mtx-st-namecell">
                                                 <v-btn v-if="!offlineMode" icon x-small color="blue darken-1"
-                                                    title="Run / re-run this sample" @click="start(-1, item.sample)">
+                                                    title="Run / re-run this sample" @click="openRerun(-1, item.sample)">
                                                     <v-icon small>mdi-play-circle</v-icon>
                                                 </v-btn>
                                                 <span class="mtx-st-label" :title="item.sample">{{ item._label }}</span>
@@ -241,7 +241,7 @@
                                                 <v-tooltip bottom v-if="!offlineMode && isStale(item.sample)">
                                                     <template v-slot:activator="{ on }">
                                                         <v-icon v-on="on" small color="amber darken-3" class="mtx-st-stale-ico"
-                                                            @click="start(-1, item.sample)">mdi-alert-circle</v-icon>
+                                                            @click="openRerun(-1, item.sample)">mdi-alert-circle</v-icon>
                                                     </template>
                                                     <span>Settings changed since the last run — this report is out of date. Click to re-run with the new settings.</span>
                                                 </v-tooltip>
@@ -1037,7 +1037,7 @@
                 :online="!offlineMode"
                 @close="dialogSampleSummary = false"
                 @open-jobs="(s) => { dialogSampleSummary = false; selectedQueueSample = s; dialogJobs = true }"
-                @rerun="(s) => start(-1, s)"
+                @rerun="(s) => { dialogSampleSummary = false; openRerun(-1, s) }"
                 @open-tass="(s) => { dialogSampleSummary = false; openTass(s) }"
             />
         </v-dialog>
@@ -1247,6 +1247,49 @@
                         </template>
                     </v-data-table>
                 </v-card-text>
+            </v-card>
+        </v-dialog>
+
+        <!-- Rerun confirmation: what will re-run, with which settings -->
+        <v-dialog v-model="rerunDialog" max-width="460">
+            <v-card v-if="rerunInfo" class="mtx-rerun">
+                <v-card-title class="text-subtitle-1 pb-1">
+                    <v-icon left color="blue darken-1">mdi-play-circle</v-icon>
+                    Rerun {{ rerunInfo.sample }}
+                </v-card-title>
+                <v-card-subtitle class="pb-2">
+                    {{ rerunInfo.files }} file{{ rerunInfo.files === 1 ? '' : 's' }} · {{ rerunInfo.label }}
+                </v-card-subtitle>
+                <v-card-text class="pb-1">
+                    <v-alert v-if="rerunInfo.stale" dense text type="warning" class="py-1 mb-2" style="font-size:12px;">
+                        Settings changed since the last run.
+                    </v-alert>
+                    <table class="mtx-rerun-params">
+                        <tr v-for="row in rerunInfo.params" :key="row[0]">
+                            <td>{{ row[0] }}</td><td :title="row[1]">{{ row[1] }}</td>
+                        </tr>
+                    </table>
+                    <template v-if="rerunInfo.minimap">
+                        <div class="mtx-sec-label mt-3 mb-1">Steps to rerun</div>
+                        <v-checkbox v-model="rerunOpts.classify" dense hide-details class="mt-0"
+                            label="Re-align reads with minimap2 (rebuild BAMs + report)" />
+                        <v-checkbox v-if="rerunInfo.tass" v-model="rerunOpts.tass" dense hide-details class="mt-1"
+                            label="Re-score TASS confidence" />
+                        <div class="mtx-hint mt-2" v-if="rerunInfo.tass && !rerunOpts.classify && rerunOpts.tass">
+                            TASS will re-score the existing alignments. Reference/alignment changes need a re-align.
+                        </div>
+                        <div class="mtx-hint mt-2" v-else-if="rerunInfo.tass && rerunOpts.classify && !rerunOpts.tass">
+                            The current TASS scores are kept and will be out of date until TASS is re-scored.
+                        </div>
+                    </template>
+                </v-card-text>
+                <v-card-actions>
+                    <v-spacer />
+                    <v-btn text small @click="rerunDialog = false">Cancel</v-btn>
+                    <v-btn small depressed color="blue darken-1" dark :disabled="!rerunCanConfirm" @click="confirmRerun">
+                        <v-icon small left>mdi-replay</v-icon>Rerun
+                    </v-btn>
+                </v-card-actions>
             </v-card>
         </v-dialog>
 
@@ -1495,6 +1538,55 @@
     },
     
     computed: {
+        // What the rerun dialog shows for the targeted sample/job.
+        rerunInfo(){
+            const t = this.rerunTarget
+            if (!t || !t.sample) return null
+            const live = (this.selectedsamplesAll || []).find(x => x && x.sample === t.sample) || {}
+            const sheet = this.sheetEntry(t.sample) || {}
+            const cfg = { ...sheet, ...(live.config || {}) }
+            const clf = this.sampleClassifier({ ...live, sample: t.sample })
+            const base = (p) => (p ? String(p).split(/[\\/]/).filter(Boolean).pop() : '—')
+            const yes = (v) => v === true || v === 'true'
+            const q = (this.queueList && this.queueList[t.sample]) || []
+            const files = t.index > -1 ? 1 : q.length
+            const minimap = clf === 'minimap2'
+            const params = []
+            if (minimap){
+                params.push(['Reference', base(cfg.minimapDatabase || cfg.database)])
+            } else {
+                params.push(['Database', base(cfg.database)])
+                // run-level Kraken2 options that differ from the defaults
+                const defaults = { 'memory-mapping': true, confidence: 0, 'minimum-base-quality': 0 }
+                const extra = Object.keys(this.config || {}).filter((k) => {
+                    const v = this.config[k] && this.config[k].value
+                    if (k in defaults) return v !== defaults[k] && v !== null && v !== ''
+                    return v === true || (typeof v === 'number' && v !== 0)
+                }).map((k) => `--${k}${typeof this.config[k].value === 'boolean' ? '' : ' ' + this.config[k].value}`)
+                params.push(['Kraken2 options', extra.length ? extra.join(' ') : 'defaults'])
+                if (clf === 'bracken' && cfg.brackenConfig) params.push(['Bracken', Object.entries(cfg.brackenConfig).map(([k, v]) => `${k}=${v}`).join(', ')])
+                if (clf === 'perseus' && cfg.perseusConfig) params.push(['Perseus', Object.entries(cfg.perseusConfig).map(([k, v]) => `${k}=${v}`).join(', ')])
+            }
+            params.push(['fastp', yes(cfg.fastp) ? 'on' : 'off'])
+            if (live.platform || cfg.platform) params.push(['Platform', live.platform || cfg.platform])
+            const tass = minimap && yes(cfg.tass)
+            if (tass){
+                const tc = cfg.tassConfig || {}
+                params.push(['TASS', `type ${tc.sampleType || 'unknown'}, min reads ${tc.minReads != null ? tc.minReads : 3}, minmapq ${tc.minmapq != null ? tc.minmapq : 5}`])
+            }
+            return {
+                sample: t.sample,
+                label: (t.index > -1 ? `job #${t.index} · ` : '') + this.classifierInfo({ ...live, sample: t.sample }).label,
+                files, minimap, tass, params,
+                stale: this.isStale(t.sample)
+            }
+        },
+        rerunCanConfirm(){
+            const i = this.rerunInfo
+            if (!i) return false
+            if (!i.minimap) return true
+            return !!this.rerunOpts.classify || (i.tass && !!this.rerunOpts.tass)
+        },
         hasSamples() {
             // any sample currently watched / loaded (server, demo, or uploaded)
             if (this.selectedsamplesAll && this.selectedsamplesAll.length > 0) return true
@@ -2156,6 +2248,9 @@
           searchIsolate: false,
           // sample / run overview dialogs
           dialogSampleSummary: false,
+          rerunDialog: false,
+          rerunTarget: null,
+          rerunOpts: { classify: true, tass: true },
           summarySample: null,
           // TASS results dialog
           dialogTass: false,
@@ -2636,19 +2731,40 @@
             }
         },
         
-        start(index, sample ){
+        start(index, sample, opts = {} ){
             if (this.offlineMode) return;
-            // rerunning applies the current settings -> no longer stale
-            this.clearStale(sample)
+            const classify = opts.classify !== false
+            const tass = opts.tass !== false
+            // rerunning the classifier applies the current settings -> no longer stale
+            if (classify) this.clearStale(sample)
             this.$emit("sendMessage", {
                 type: "rerun",
                 run: this.selectedRun,
                 overwrite: true,
                 sample: sample,
                 index: index,
+                classify,
+                tass,
                 full: index > -1 ? false : true,
                 "message" : `Begin rerun of ${sample}, job # ${index}`
             })
+        },
+        // Rerun dialog: show what will re-run; minimap2+TASS can pick steps.
+        openRerun(index, sample){
+            if (this.offlineMode) return
+            this.rerunTarget = { index, sample }
+            this.rerunOpts = { classify: true, tass: true }
+            this.rerunDialog = true
+        },
+        confirmRerun(){
+            const t = this.rerunTarget
+            const info = this.rerunInfo
+            if (!t || !info) return
+            const opts = info.minimap
+                ? { classify: !!this.rerunOpts.classify, tass: info.tass ? !!this.rerunOpts.tass : false }
+                : { classify: true, tass: true }
+            this.start(t.index, t.sample, opts)
+            this.rerunDialog = false
         },
         barcode(item){
             this.$emit("barcode", item)
@@ -3806,4 +3922,8 @@ code {
     overflow: visible !important;
     padding: 8px 12px !important;
 }
+.mtx-rerun-params { width: 100%; border-collapse: collapse; font-size: 12px; }
+.mtx-rerun-params td { padding: 3px 0; border-bottom: 1px solid rgba(0,0,0,0.06); vertical-align: top; }
+.mtx-rerun-params td:first-child { color: rgba(0,0,0,0.55); width: 38%; padding-right: 8px; white-space: nowrap; }
+.mtx-rerun-params td:last-child { word-break: break-all; }
 </style>

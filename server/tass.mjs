@@ -63,6 +63,21 @@ const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
 const fingerprint = (p) => { try { const st = fs.statSync(p); return st.size > 0 ? `${st.size}:${Math.round(st.mtimeMs)}` : null } catch (e) { return null } }
 const exists = (p) => { try { fs.accessSync(p); return true } catch (e) { return false } }
 
+// The seqid2taxid map(s) tass_prepare.py / minimap2_to_kreport.py read for a
+// reference. Part of the input key: when an accession gets linked to a taxid
+// after scoring (the converter appends to the map), the old TASS result still
+// names it by accession, so it must be re-scored.
+function taxidMapKey(ref) {
+    if (!ref) return ''
+    let stem = String(ref)
+    for (const ext of ['.fasta.gz', '.fa.gz', '.fna.gz', '.gz', '.fasta', '.fa', '.fna', '.mmi']) {
+        if (stem.toLowerCase().endsWith(ext)) { stem = stem.slice(0, -ext.length); break }
+    }
+    const cands = [`${stem}.seqid2taxid.map`, `${ref}.seqid2taxid.map`, path.join(path.dirname(ref), 'seqid2taxid.map'),
+        path.join(os.homedir(), '.cache', 'mytax2', 'maps', `${path.basename(stem)}.seqid2taxid.map`)]
+    return cands.map((p) => fingerprint(p)).filter(Boolean).join(',')
+}
+
 function platformFor(p) {
     const s = String(p || '').toLowerCase()
     if (/^(ill|mis|next|nova|hiseq|sr|short)/.test(s)) return 'illumina'
@@ -329,7 +344,10 @@ export class TassScorer {
         out.sort((a, b) => a.path.localeCompare(b.path))
         return out
     }
-    _bamKey(bams) { return bams.map((b) => `${path.basename(b.path)}=${b.fp}`).join('|') }
+    _bamKey(bams) {
+        const map = taxidMapKey(this.sample.minimapDatabase || this.sample.database)
+        return bams.map((b) => `${path.basename(b.path)}=${b.fp}`).join('|') + (map ? `|map=${map}` : '')
+    }
 
     _spawn(cmd, args, { cwd, capture = false } = {}) {
         return new Promise((resolve, reject) => {

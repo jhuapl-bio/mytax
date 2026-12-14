@@ -648,7 +648,9 @@ io.on('connection', (ws) => {
   })
   ws.on('rerun', (msg) => {
     logger.info(`${msg.index}: ${msg.sample}, ${msg.run} rerunning....`)
-    storage.orchestrator.rerun(msg.index, msg.sample, msg.run)
+    // classify/tass: optional per-step choices from the rerun dialog
+    // (default true = previous behaviour, rerun everything).
+    storage.orchestrator.rerun(msg.index, msg.sample, msg.run, { classify: msg.classify, tass: msg.tass })
   })
   // Stop listening on a paired-read directory (manual "stop watching" control).
   ws.on('stopPairWatch', async (msg) => {
