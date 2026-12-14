@@ -474,6 +474,19 @@ class RoundRobinScheduler {
 			r.total = s.total
 			r.percent = s.total ? Math.round(((s.done + s.failed) / s.total) * 100) : 0
 		}
+		// Terminal outcome per run (provided by the orchestrator; see
+		// Orchestrator.runOutcomes). Ensures idle runs are listed too.
+		if (typeof this.outcomeProvider === 'function') {
+			try {
+				const outcomes = this.outcomeProvider() || {}
+				for (const [runName, o] of Object.entries(outcomes)) {
+					const r = ensure(runName)
+					if (r) r.outcome = o
+				}
+			} catch (err) {
+				logger.error(`${err} building run outcomes`)
+			}
+		}
 		return {
 			runs: Array.from(runs.values()),
 			total: this.totalPending() + this.active,

@@ -21,6 +21,7 @@
           <v-select
             v-model="selectedAttribute"
             :items="ranks"
+            @change="rankTouched = true"
             dense
             hide-details
             solo
@@ -98,7 +99,10 @@ export default {
       // The heatmap shows a fixed number of taxa per rank.
       taxaLimit: 1000,
       selectedTaxid: 0,
-      selectedAttribute: 'G',
+      selectedAttribute: 'S',
+      // false until the user picks a rank themselves; until then the heatmap
+      // follows the most specific rank that has calls (species first).
+      rankTouched: false,
       legendPlacement: 'bottom',
       // TASS overlay: sample -> { taxid -> { tass, passes, name } }, built from
       // the on-demand `getTass` results. Off by default; remembered per browser.
@@ -192,7 +196,7 @@ export default {
   },
   watch: {
     socket() { this.bindTass(); this.requestTass(true) },
-    run() { this.tassBySample = {}; this.requestTass(true) },
+    run() { this.tassBySample = {}; this.rankTouched = false; this.requestTass(true) },
     sampleKeys(n, o) { if ((n || []).length !== (o || []).length) this.requestTass(true) },
     showTass(v) {
       try { localStorage.setItem('mtx.heatmap.showTass', v ? '1' : '0') } catch (e) { /* storage unavailable */ }
@@ -225,10 +229,14 @@ export default {
           .sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))
         const found = [...base, ...subs]
         if (found.length) this.ranks = found.map((c) => ({ text: rankLabel(c), value: c }))
-        if (this.ranks.findIndex((r) => r.value === this.selectedAttribute) === -1) {
-          this.selectedAttribute = present.has('G')
-            ? 'G'
-            : (found[found.length - 1] || 'G')
+        // Default rank: species when any species-level calls exist, otherwise
+        // subspecies, then genus and upward. Re-evaluated as reports stream in
+        // (early reports may not have species yet) until the user picks a rank;
+        // after that we only step in if their rank disappears from the data.
+        const preferred = ['S', ...subs, 'G', 'F', 'O', 'C', 'P', 'D'].find((r) => present.has(r))
+        const missing = this.ranks.findIndex((r) => r.value === this.selectedAttribute) === -1
+        if (preferred && (!this.rankTouched || missing) && this.selectedAttribute !== preferred) {
+          this.selectedAttribute = preferred
         }
       }
     }

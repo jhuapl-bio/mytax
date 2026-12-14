@@ -42,6 +42,15 @@
                   class="mtx-plate-input-wide"
               ></v-select>
             </div>
+            <!-- show / hide specific taxa (floating panel with search) -->
+            <div class="mtx-plate-ctrl-wrap">
+              <span class="mtx-plate-ctrl-label">Taxa <InfoIcon text="Open a small window to search every taxon at this rank and show or hide specific ones. Hide all, then Show the ones you want, or Show a taxon outside Top N to pin it onto the heatmap." /></span>
+              <button type="button" data-tfp-open class="mtx-taxa-btn" :class="{ on: taxaPanelOpen, active: taxaFilterActive }" @click="toggleTaxaPanel">
+                <v-icon small>mdi-eye-settings-outline</v-icon>
+                <span>Show / hide…</span>
+                <span v-if="taxaFilterBadge" class="mtx-taxa-badge">{{ taxaFilterBadge }}</span>
+              </button>
+            </div>
             <!-- TASS overlay (only when some sample has TaxTriage scores) -->
             <div v-if="tassAvailable" class="mtx-plate-ctrl-wrap mtx-tass-ctrl" :class="{ on: tassActive }">
               <span class="mtx-plate-ctrl-label">TASS overlay <InfoIcon text="TaxTriage TASS confidence (0–100) for genus and species cells of samples scored with TASS. Badges show the score; colours compare it with the cut-off. Hover a cell for details, click its badge for the sample's full TASS table." /></span>
@@ -108,6 +117,12 @@
             <span v-if="!isDrilledToSpecies">Click a genus cell (or its label on the left axis) to drill down to species.</span>
             <span v-else>Species under genus {{ drillTarget }} across samples.</span>
           </div>
+          <div v-if="taxaFilterActive" class="mtx-taxa-note">
+            <v-icon x-small color="#8a1f1f">mdi-eye-off-outline</v-icon>
+            <span>{{ taxaFilterSummary }}</span>
+            <button type="button" data-tfp-open @click="toggleTaxaPanel">Edit</button>
+            <button type="button" @click="setTaxaFilter(null)">Show all</button>
+          </div>
           <!-- TASS legend -->
           <div v-if="tassActive" class="mtx-tass-legend">
             <span class="mtx-tass-legend-h"><v-icon x-small color="#15803d">mdi-shield-check</v-icon> TASS</span>
@@ -138,6 +153,17 @@
           </div>
         </v-col>
     </v-row>
+    <TaxaFilterPanel
+      v-if="taxaPanelOpen"
+      :items="taxaCatalog"
+      :value="currentTaxaFilter"
+      :rankLabel="taxaRankLabel"
+      :sampleCount="samplenames ? samplenames.length : 0"
+      :topN="top_n"
+      :anchor="taxaPanelAnchor"
+      @input="setTaxaFilter"
+      @close="taxaPanelOpen = false"
+    />
   </v-container>
 </template>
 
@@ -147,9 +173,11 @@
   function loadTassPref(k, d){ try { const v = localStorage.getItem(TASS_PREF + k); return v == null ? d : v } catch (e) { return d } }
   import InfoIcon from '@/components/InfoIcon.vue'
   import PlotExportButton from '@/components/PlotExportButton.vue'
+  import TaxaFilterPanel from '@/components/TaxaFilterPanel.vue'
+  const blankTaxaFilter = () => ({ hideAll: false, hidden: {}, shown: {} })
   export default {
     name: 'Plates',
-    components: { InfoIcon, PlotExportButton },
+    components: { InfoIcon, PlotExportButton, TaxaFilterPanel },
     props: ["inputdata", "namesData", "socket", 'samplenames', 'selectedTaxid', 'selectedAttribute', 'legendPlacement',
       // optional TASS overlay: sample -> { threshold, groups, scores: { taxid -> {...} } }
       'tassData', 'tassOn'],
@@ -213,6 +241,13 @@
       ],
       width: 500,
       drillTarget: null,
+      // Show / hide taxa: one filter per heatmap view (rank, or species-under-genus
+      // when drilled) -> { hideAll, hidden: {name:1}, shown: {name:1} }.
+      taxaFilters: {},
+      taxaPanelOpen: false,
+      taxaPanelAnchor: null,
+      // every taxon at the current view: [{ name, source, reads, samples, onPlot }]
+      taxaCatalog: [],
       selectedNameAttr: 'default (scientific name)',
       valueAttr: {
           value: 'num_fragments_clade_fraction',
@@ -274,6 +309,43 @@
       },
       isDrilledToSpecies(){
         return this.selectedAttribute === 'G' && !!this.drillTarget
+      },
+      taxaViewKey(){
+        return this.isDrilledToSpecies ? `S@${this.drillTarget}` : String(this.selectedAttribute || '')
+      },
+      currentTaxaFilter(){
+        return this.taxaFilters[this.taxaViewKey] || blankTaxaFilter()
+      },
+      taxaFilterActive(){
+        const f = this.currentTaxaFilter
+        return !!(f.hideAll || Object.keys(f.hidden).length || Object.keys(f.shown).length)
+      },
+      taxaFilterBadge(){
+        const f = this.currentTaxaFilter
+        if (f.hideAll) return `only ${Object.keys(f.shown).length}`
+        const h = Object.keys(f.hidden).length
+        const p = Object.keys(f.shown).length
+        return [h ? `${h} hidden` : '', p ? `+${p}` : ''].filter(Boolean).join(' ')
+      },
+      taxaFilterSummary(){
+        const f = this.currentTaxaFilter
+        const n = (k) => `${k} tax${k === 1 ? 'on' : 'a'}`
+        if (f.hideAll) {
+          const k = Object.keys(f.shown).length
+          return k ? `Showing only ${n(k)} you picked (Top N not applied).` : 'Every taxon is hidden.'
+        }
+        const parts = []
+        const h = Object.keys(f.hidden).length
+        const p = Object.keys(f.shown).length
+        if (h) parts.push(`${n(h)} hidden`)
+        if (p) parts.push(`${n(p)} pinned beyond Top N`)
+        return parts.join(' · ') + '.'
+      },
+      taxaRankLabel(){
+        if (this.isDrilledToSpecies) return `Species in ${this.drillTarget}`
+        const code = String(this.selectedAttribute || '')
+        if (/^S\d+$/.test(code)) return `Subspecies (${code})`
+        return ({ D: 'Domain', P: 'Phylum', C: 'Class', O: 'Order', F: 'Family', G: 'Genus', S: 'Species' })[code] || code
       },
       nameTypes() {
         const base = ['default (scientific name)']
@@ -390,7 +462,8 @@
           const w = entries[0] ? entries[0].contentRect.width : 0
           const prev = this._lastWidth
           this._lastWidth = w
-          if (w === 0) return
+          // pane hidden (tab switched away): close the floating taxa panel too
+          if (w === 0) { this.taxaPanelOpen = false; return }
           // First measurement with nothing deferred: mounted() draws it.
           if (prev === -1 && !this._pendingPlot) return
           // Replot when the pane becomes visible again, or when a draw was
@@ -425,6 +498,19 @@
         svg.selectAll('g.nodestop2').style('opacity', (d) => this._tassOpacity ? this._tassOpacity(d) : 1)
         svg.selectAll('rect.mtx-band').style('opacity', 0.12)
         svg.selectAll('rect.mtx-band-accent').style('opacity', 0.7)
+      },
+      toggleTaxaPanel(e){
+        if (this.taxaPanelOpen) { this.taxaPanelOpen = false; return }
+        const el = e && e.currentTarget
+        if (el && el.getBoundingClientRect) {
+          const r = el.getBoundingClientRect()
+          this.taxaPanelAnchor = { x: r.right, y: r.bottom }
+        }
+        this.taxaPanelOpen = true
+      },
+      setTaxaFilter(v){
+        this.$set(this.taxaFilters, this.taxaViewKey, v || blankTaxaFilter())
+        this.makePlot()
       },
       clearDrill(){
         if (!this.isDrilledToSpecies) {
@@ -502,6 +588,8 @@
           }
         }
         let tops = []
+        const taxaF = this.currentTaxaFilter
+        const taxaCat = {}
         for (let [samplename, sample] of Object.entries(this.inputdata)){
           if (sample){
             let data = sample.filter((f)=>{
@@ -527,6 +615,7 @@
                 const first = rows[0] || {}
                 return {
                   value: d3.sum(rows, (r) => this.selectMetric(r, this.fullsize[samplename])),
+                  reads: d3.sum(rows, (r) => Number(r.num_fragments_clade) || 0),
                   row: first
                 }
               },
@@ -538,25 +627,37 @@
                 abu: payload.value,
                 rank: payload.row.rank_code,
                 source: payload.row.source,
-                taxid: payload.row.taxid
+                taxid: payload.row.taxid,
+                reads: payload.reads
               }))
               .sort((a, b) => b.abu - a.abu)
-            let top_n = this.top_n
-            this.parseddata[samplename] = sorted
-            if (sorted.length  > 0){
-              for (let i = 0; i < top_n; i++){
-                if (i < sorted.length && isFinite(sorted[i].abu)){
+            // catalogue of every taxon in this view (for the show / hide panel)
+            sorted.forEach((t) => {
+              const c = taxaCat[t.top] || (taxaCat[t.top] = { name: t.top, source: t.source || '', reads: 0, samples: 0, onPlot: false })
+              c.reads += t.reads || 0
+              c.samples += 1
+            })
+            // Show / hide: hidden taxa are dropped *before* Top N (so the next
+            // taxa move up); pinned taxa are added on top of Top N. In
+            // "hide all" mode only the picked taxa are drawn, Top N ignored.
+            const visible = sorted.filter((t) => taxaF.hideAll ? !!taxaF.shown[t.top] : !taxaF.hidden[t.top])
+            const top_n = taxaF.hideAll ? visible.length : (Number(this.top_n) || 0)
+            const picked = visible.slice(0, top_n)
+            if (!taxaF.hideAll) visible.slice(top_n).forEach((t) => { if (taxaF.shown[t.top]) picked.push(t) })
+            this.parseddata[samplename] = visible
+            if (picked.length > 0){
+              picked.forEach((t) => {
+                if (isFinite(t.abu)){
                   tops.push({
-                    name: samplename, 
-                    top: sorted[i].top,
-                    abu: sorted[i].abu,
-                    rank: sorted[i].rank,
-                    source: sorted[i].source,
-                    taxid: sorted[i].taxid
+                    name: samplename,
+                    top: t.top,
+                    abu: t.abu,
+                    rank: t.rank,
+                    source: t.source,
+                    taxid: t.taxid
                   })
-                } 
-              }
-       
+                }
+              })
             } else {
               // tops.push({
               //   name: samplename,
@@ -570,6 +671,8 @@
         let unique_taxids = [ ... new Set(tops.filter((f)=>{
           return f.top && f.top !== 'Nothing'
         }).map((f)=> f.top))]
+        const onPlot = new Set(unique_taxids)
+        this.taxaCatalog = Object.values(taxaCat).map((c) => ({ ...c, onPlot: onPlot.has(c.name) }))
 
         // --- colour key = the taxon at the *currently selected* rank. Each row
         // normally IS a taxon at that rank, so every distinct taxon gets its own
@@ -669,7 +772,7 @@
             .attr('text-anchor', 'middle')
             .attr('fill', '#718096')
             .style('font-size', '14px')
-            .text(this.isDrilledToSpecies ? `No species found under genus ${this.drillTarget}.` : 'No data available for this rank.')
+            .text(this.isDrilledToSpecies ? `No species found under genus ${this.drillTarget}.` : (this.taxaFilterActive ? 'Every taxon at this rank is hidden. Use Show / hide… to pick some.' : 'No data available for this rank.'))
           return
         }
 
@@ -1286,6 +1389,30 @@
   margin-top: 2px;
 }
 
+.mtx-taxa-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 32px; margin-top: 2px;
+  padding: 0 11px 0 8px; border-radius: 8px; cursor: pointer; white-space: nowrap;
+  font-size: 13px; font-weight: 600; color: #04527d;
+  background: #f3f8fc; border: 1px solid #c6dcec;
+}
+.mtx-taxa-btn .v-icon { color: #04527d !important; }
+.mtx-taxa-btn:hover { background: #e2eef8; }
+.mtx-taxa-btn.on { background: #04527d; color: #fff; border-color: #04527d; }
+.mtx-taxa-btn.on .v-icon { color: #fff !important; }
+.mtx-taxa-badge {
+  font-size: 10.5px; font-weight: 700; line-height: 1; padding: 3px 6px; border-radius: 999px;
+  background: #b42318; color: #fff;
+}
+.mtx-taxa-note {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 6px;
+  padding: 4px 10px; border-radius: 8px; font-size: 12px; color: #5b2020;
+  background: #fff6f5; border: 1px solid #f1cfca;
+}
+.mtx-taxa-note button {
+  font: inherit; font-size: 11px; padding: 1px 8px; border-radius: 5px; cursor: pointer;
+  border: 1px solid #cfd8de; background: #fff; color: #04527d;
+}
+.mtx-taxa-note button:hover { background: #eef5fb; }
 .mtx-drill-note {
   font-size: 12px;
   color: #486581;

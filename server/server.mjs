@@ -216,6 +216,10 @@ export  class Orchestrator {
 
         this.changeReportDir() 
         this.runs = []
+        // Per-run outcome (done / some failed / all failed / database problem),
+        // folded into the all-runs queue summary so the run dropdown shows a
+        // terminal state even for runs that finished before this server started.
+        scheduler.outcomeProvider = () => this.runOutcomes()
         this.defaultwatchpath = "/var/lib/minknow/data" 
         this.defaultdatabase = path.join(this.homepath, ".config", "mytax2", "databases", "k2_viral")
         // this.portServer = 7688
@@ -1409,6 +1413,76 @@ export  class Orchestrator {
             logger.error(`${err} error building queue board`)
             return { run, laneOrder: [], lanes: [], upNext: [] }
         }
+    }
+    // Per-run outcome from every sample's job records (works across restarts,
+    // unlike the scheduler's session-only counters) plus a cheap database check.
+    runOutcomes(){
+        const out = {}
+        const now = Date.now()
+        if (!this._dbCheck) this._dbCheck = new Map()
+        const dbProblem = (sample) => {
+            const clf = String(sample.classifier || 'kraken2').toLowerCase()
+            const ref = clf === 'minimap2' ? (sample.minimapDatabase || sample.database) : sample.database
+            if (!ref) return 'No database/reference set'
+            const key = `${clf}|${ref}`
+            const hit = this._dbCheck.get(key)
+            if (hit && now - hit.at < 15000) return hit.msg
+            let msg = null
+            try {
+                if (clf === 'minimap2'){
+                    if (!fs.existsSync(ref)) msg = `Reference not found: ${path.basename(ref)}`
+                } else {
+                    const dir = resolveKrakenDbDirSync(ref)
+                    const missing = ['hash.k2d', 'opts.k2d', 'taxo.k2d'].filter((f) => !fs.existsSync(path.join(dir, f)))
+                    if (!fs.existsSync(ref)) msg = `Database not found: ${path.basename(ref)}`
+                    else if (missing.length) msg = `Database incomplete (${missing.join(', ')} missing): ${path.basename(ref)}`
+                }
+            } catch (e) { msg = null }
+            this._dbCheck.set(key, { at: now, msg })
+            return msg
+        }
+        const kindOf = (err) => {
+            const e = String(err || '')
+            if (/taxo\.k2d|hash\.k2d|opts\.k2d|does not contain necessary file|database/i.test(e)) return 'Database incomplete or not found'
+            if (/Perseus scored none|not NCBI taxids/i.test(e)) return 'Database taxids are not NCBI (Perseus)'
+            if (/ENOENT|No such file/i.test(e)) return 'Input/output file missing'
+            if (/Canceled job/i.test(e)) return null
+            return null
+        }
+        for (const r of this.runs || []){
+            if (!r || !r.run) continue
+            const o = { samples: 0, files: 0, done: 0, failed: 0, cancelled: 0, failedSamples: 0,
+                issues: [], tassErrors: 0, lastError: null }
+            for (const name of Object.keys(r.samples || {})){
+                const s = r.samples[name]
+                if (!s) continue
+                o.samples += 1
+                let sFailed = 0
+                for (const job of (s.queueRecords || [])){
+                    if (!job) continue
+                    const st = job.status || {}
+                    o.files += 1
+                    if (st.running || st.waiting) continue
+                    if (st.cancelled || st.success === -1) o.cancelled += 1
+                    else if (st.success === true) o.done += 1
+                    else if (st.success === false || (st.error && st.success !== null)){
+                        o.failed += 1; sFailed += 1
+                        const k = kindOf(st.error)
+                        if (k && !o.issues.includes(k)) o.issues.push(k)
+                        if (!o.lastError && st.error) o.lastError = `${name}: ${String(st.error).trim().split(/\r?\n/).pop().slice(0, 160)}`
+                    }
+                }
+                if (sFailed) o.failedSamples += 1
+                const db = dbProblem(s)
+                if (db){ const m = `${s.label || name}: ${db}`; if (o.issues.length < 6) o.issues.push(m); o.dbIssues = (o.dbIssues || 0) + 1 }
+                try {
+                    const t = s.tassScorer
+                    if (t && t.enabled() && (t.state === 'error' || t.state === 'unavailable')) o.tassErrors += 1
+                } catch (e) { /* ignore */ }
+            }
+            out[r.run] = o
+        }
+        return out
     }
     // Lightweight, ALL-runs summary (counts + rotation order only, no per-job
     // status payloads) so the queue board can show what's queued across every

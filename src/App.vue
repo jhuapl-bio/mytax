@@ -476,6 +476,10 @@
                             v-else-if="runStatus(item).pending > 0"
                             class="mtx-run-pill mtx-run-pill-queued"
                           >{{ runStatus(item).pending }} queued</span>
+                          <span
+                            v-else-if="runStatus(item).outcome && runStatus(item).outcome.failed > 0"
+                            class="mtx-run-pill mtx-run-pill-failed"
+                          >{{ runStatus(item).outcome.failed }} failed</span>
                         </v-list-item-title>
                         <v-list-item-subtitle class="mtx-run-option-sub">
                           {{ runStatusLabel(item) }}
@@ -1011,7 +1015,8 @@ export default {
             done: r.done || 0,
             failed: r.failed || 0,
             total: r.total || 0,
-            percent: r.percent || 0
+            percent: r.percent || 0,
+            outcome: r.outcome || null
           }
         })
         return map
@@ -2532,7 +2537,7 @@ export default {
         // Activity for one run name, always returning a full shape so the
         // wheel component never has to null-check.
         runStatus(run){
-          const empty = { running: 0, pending: 0, done: 0, failed: 0, total: 0, percent: 0 }
+          const empty = { running: 0, pending: 0, done: 0, failed: 0, total: 0, percent: 0, outcome: null }
           if (!run) return empty
           return this.runActivityMap[run] || empty
         },
@@ -2544,6 +2549,16 @@ export default {
               (s.pending ? `, ${s.pending} queued` : '')
           }
           if (s.pending > 0) return `${s.pending} queued · ${s.percent}% complete`
+          const o = s.outcome
+          if (o){
+            const files = `${o.files} file${o.files === 1 ? '' : 's'}`
+            if (o.dbIssues && o.issues.length) return o.issues[0]
+            if (o.files && o.failed >= o.files - o.cancelled && o.failed > 0) return `All ${o.failed} job${o.failed === 1 ? '' : 's'} failed${o.issues[0] ? ` — ${o.issues[0]}` : ''}`
+            if (o.failed > 0) return `${o.failed} of ${files} failed (${o.failedSamples} sample${o.failedSamples === 1 ? '' : 's'}) · ${o.done} done`
+            if (o.tassErrors > 0) return `Done · ${o.done} of ${files} · TASS failed for ${o.tassErrors} sample${o.tassErrors === 1 ? '' : 's'}`
+            if (o.files > 0 && o.done > 0) return `Done · ${o.done} of ${files} classified across ${o.samples} sample${o.samples === 1 ? '' : 's'}`
+            if (o.samples > 0) return `Idle · ${o.samples} sample${o.samples === 1 ? '' : 's'}, nothing classified yet`
+          }
           if (s.failed > 0) return `${s.failed} failed · ${s.done} completed`
           if (s.total > 0) return `Idle · ${s.done} of ${s.total} completed`
           return 'Idle'
@@ -3466,12 +3481,16 @@ th, td {
   white-space: nowrap;
 }
 .mtx-run-pill-run {
-  background: #e1f5fe;
-  color: #0277bd;
+  background: #e3ecf9;
+  color: #1a4f9c;
 }
 .mtx-run-pill-queued {
-  background: #fff8e1;
-  color: #b45309;
+  background: #e3ecf9;
+  color: #1a4f9c;
+}
+.mtx-run-pill-failed {
+  background: #fff1e0;
+  color: #c2410c;
 }
 
 .mtx-filters .v-select .v-input__slot {
